@@ -4,6 +4,7 @@ mod sizes;
 mod compressors;
 pub(crate) mod errors;
 mod codec;
+mod lookup;
 pub(crate) mod iter;
 
 use std::fmt;
@@ -97,8 +98,8 @@ pub struct Shrewd(Inner);
 impl Shrewd {
     /// Compresses `v`, taking ownership of it.
     ///
-    /// The input vector is freed while the result is built, so the full data is never held
-    /// twice. An empty vector is valid and gives a result with a length of 0.
+    /// The input vector is freed once the result is built, so the input is never copied. An
+    /// empty vector is valid and gives a result with a length of 0.
     ///
     /// ```
     /// use shrewd_rs::Shrewd;

@@ -116,7 +116,7 @@ impl HyperLogLog {
 
     #[inline]
     pub(crate) fn insert(&mut self, value: i64) {
-        let hash = Self::mix(value as u64);
+        let hash = splitmix64(value as u64);
         let idx = (hash & ((1 << self.precision) - 1)) as usize;
         let rest = hash >> self.precision;
         let rank = (rest.trailing_zeros() + 1) as u8;
@@ -128,12 +128,15 @@ impl HyperLogLog {
     pub(crate) fn estimate(&self) -> usize {
         let m = self.registers.len() as f64;
         let alpha = 0.7213 / (1.0 + 1.079 / m);
-        let sum: f64 = self.registers.iter().map(|&r| 2f64.powi(-(r as i32))).sum();
+        // One pass for both sums. 2^-r is built from its exponent bits instead of with `powi`;
+        // r is at most 65, so the exponent never leaves the normal range.
+        let (sum, zeros) = self.registers.iter().fold((0f64, 0usize), |(sum, zeros), &r| {
+            (sum + f64::from_bits((1023 - u64::from(r)) << 52), zeros + usize::from(r == 0))
+        });
         let raw = alpha * m * m / sum;
 
         // Small-range correction (linear counting) — matters when cardinality << m
         let final_est = if raw <= 2.5 * m {
-            let zeros = self.registers.iter().filter(|&&r| r == 0).count();
             if zeros != 0 {
                 m * (m / zeros as f64).ln()
             } else {
@@ -144,15 +147,15 @@ impl HyperLogLog {
         };
         (final_est.round() as usize).max(1)
     }
+}
 
-    // splitmix64 finalizer — cheap, well-distributed, no external dependency
-    #[inline]
-    fn mix(mut z: u64) -> u64 {
-        z = z.wrapping_add(0x9E3779B97F4A7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^ (z >> 31)
-    }
+// splitmix64 finalizer — cheap, well-distributed, no external dependency
+#[inline]
+pub(crate) fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E3779B97F4A7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
 }
 
 #[cfg(test)]
@@ -182,5 +185,20 @@ mod tests {
         assert_eq!(DataSize::calculate(-5000000000), DataSize::I64);
         assert_eq!(DataSize::calculate(i64::MIN), DataSize::I64);
         assert_eq!(DataSize::calculate(i64::MAX), DataSize::I64);
+    }
+
+    #[test]
+    fn test_hyperloglog_estimate() {
+        // Exact while the counts are small (linear counting), within a few percent after that.
+        for (distinct, tolerance) in [(1, 0), (10, 0), (1_000, 20), (100_000, 4_000), (1_000_000, 40_000)] {
+            let mut hll = HyperLogLog::new(12);
+            for value in 0..distinct {
+                hll.insert(value as i64 * 7_919);
+                hll.insert(value as i64 * 7_919); // repeats must not count
+            }
+            let estimate = hll.estimate();
+            assert!(estimate.abs_diff(distinct) <= tolerance, "{distinct} distinct, estimated {estimate}");
+        }
+        assert_eq!(HyperLogLog::new(12).estimate(), 1, "an empty sketch reports at least 1");
     }
 }

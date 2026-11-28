@@ -5,7 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{Dataset, Dictionary, Offset, Size, LENS};
+use common::{Dataset, Dictionary, ManyDistinct, Offset, Size, LENS};
 use shrewd_rs::Shrewd;
 
 struct Counting;
@@ -101,7 +101,7 @@ fn report<D: Dataset>(len: usize) {
 
     println!(
         "{:<10} {:>9} | {:>11} {:>11} {:>11} {:>11} {:>6.1}% | {:>11} {:>11}",
-        D::STRATEGY,
+        D::LABEL,
         len,
         human_readable(input),
         human_readable(pack.peak),
@@ -111,9 +111,10 @@ fn report<D: Dataset>(len: usize) {
         human_readable(to_bytes.peak),
         human_readable(from_bytes.peak),
     );
-    if packed_heap != reported_heap {
-        println!("  ^ size() disagrees with the measured heap by {} bytes", packed_heap as isize - reported_heap as isize);
-    }
+    assert_eq!(
+        reported_heap, packed_heap,
+        "{} len {len}: memory_size() disagrees with the allocator", D::LABEL
+    );
 }
 
 /// Total bytes a container of `len` values occupies: its heap plus the value itself.
@@ -206,6 +207,7 @@ fn main() {
         report::<Size>(len);
         report::<Offset>(len);
         report::<Dictionary>(len);
+        report::<ManyDistinct>(len);
     }
     compare_with_vec();
 }

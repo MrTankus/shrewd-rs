@@ -1,7 +1,7 @@
 use std::cmp::max;
 use std::mem::{size_of, size_of_val};
-use std::collections::{HashMap};
 use super::sizes::{HyperLogLog, DataSize, IndexSize};
+use super::lookup::ValueIndex;
 use super::{Compressor, Shrewd, Inner, SizeCompressor, OffsetCompressor, DictionaryCompressor, CompressorType};
 use super::errors::DecodeError;
 use super::codec::Reader;
@@ -38,57 +38,38 @@ fn expect_header(reader: &mut Reader, expected: CompressorType) -> Result<(), De
 }
 
 impl Compressor for Shrewd {
-    fn pack(v: Vec<i64>) -> Self {
+    fn pack(mut v: Vec<i64>) -> Self {
         if v.is_empty() {
             return Shrewd(Inner::Size(SizeCompressor::pack(v)));
         }
 
-        // --- PHASE 1: LIGHTWEIGHT ESTIMATION PASS (O(N)) ---
-        let mut min_val = v[0];
-        let mut max_val = v[0];
+        // Pass 1: the minimum and maximum. Written without branches so that it vectorizes.
+        let (min_val, max_val) = v
+            .iter()
+            .fold((i64::MAX, i64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+        let size_width = max(DataSize::calculate(min_val), DataSize::calculate(max_val));
+        let (center, offset_width) = OffsetCompressor::midpoint_and_width(min_val, max_val);
+        // An Offset value is never wider than a Size value, so this is the smaller of the two.
+        let plain_bytes = v.len() * offset_width as usize;
 
-        let mut hll = HyperLogLog::new(12);
-
-        for &value in v.iter() {
-            if value < min_val {
-                min_val = value;
+        // Only when a dictionary could be smaller: estimate the distinct count (for values wider
+        // than 2 bytes), then give every value its index, stopping once there are too many.
+        if let Some(max_distinct) = DictionaryCompressor::max_useful_distinct(v.len(), offset_width)
+            && let Some(expected) = DictionaryCompressor::expected_distinct(&v, offset_width, max_distinct)
+            && let Some(lookup) = DictionaryCompressor::index_in_place(&mut v, max_distinct, expected)
+        {
+            let index_size = IndexSize::calculate(lookup.len() - 1);
+            let dictionary_bytes = v.len() * index_size as usize + lookup.len() * size_of::<i64>();
+            if dictionary_bytes < plain_bytes {
+                return Shrewd(Inner::Dictionary(DictionaryCompressor::from_indices(v, lookup, index_size)));
             }
-            if value > max_val {
-                max_val = value;
-            }
-
-            hll.insert(value);
+            DictionaryCompressor::restore(&mut v, &lookup);
         }
 
-        let original_data_size = max(DataSize::calculate(min_val), DataSize::calculate(max_val));
-        let (center, max_delta_from_center) = OffsetCompressor::midpoint_and_width(min_val, max_val);
-
-        // --- PHASE 2: CALCULATE PRECISE METRIC FOOTPRINTS (O(1)) ---
-        // 1. SizeCompressor Footprint
-        let size_est_bytes = v.len() * original_data_size as u8 as usize;
-
-        // 2. OffsetCompressor Footprint
-        let offset_est_bytes = v.len() * max_delta_from_center as u8 as usize;
-
-        // 3. DictionaryCompressor Footprint
-        let unique_count = hll.estimate().min(v.len()); // Highly scalable O(1) extraction
-        let dict_idx_width = IndexSize::calculate(if unique_count > 0 {
-            unique_count - 1
+        if offset_width < size_width {
+            Shrewd(Inner::Offset(OffsetCompressor::_compress(v, center, offset_width)))
         } else {
-            0
-        });
-        let dict_est_bytes =
-            (v.len() * dict_idx_width as u8 as usize) + (unique_count * size_of::<i64>());
-
-        // --- PHASE 3: EVALUATE WINNER AND DISPATCH INITIALIZATION ---
-        let low_uniqueness = unique_count < v.len() / 2;
-
-        if low_uniqueness && dict_est_bytes < size_est_bytes && dict_est_bytes < offset_est_bytes {
-            Shrewd(Inner::Dictionary(DictionaryCompressor::_compress(v, unique_count)))
-        } else if offset_est_bytes < size_est_bytes {
-            Shrewd(Inner::Offset(OffsetCompressor::_compress(v, center, max_delta_from_center)))
-        } else {
-            Shrewd(Inner::Size(SizeCompressor::_compress(v, original_data_size)))
+            Shrewd(Inner::Size(SizeCompressor::_compress(v, size_width)))
         }
     }
 
@@ -156,37 +137,59 @@ impl Compressor for Shrewd {
 
 
 impl SizeCompressor {
-    pub(crate) fn _compress(v: Vec<i64>, data_size:DataSize) -> Self {
-        let mut data: Vec<u8> = Vec::with_capacity(v.len() * data_size as usize);
-
-        match data_size {
-            DataSize::I8 => {
-                for value in v {
-                    data.push(value as i8 as u8);
-                }
-            }
-            DataSize::I16 => {
-                for value in v {
-                    data.extend_from_slice(&(value as i16).to_le_bytes());
-                }
-            }
-            DataSize::I32 => {
-                for value in v {
-                    data.extend_from_slice(&(value as i32).to_le_bytes());
-                }
-            }
-            DataSize::I64 => {
-                for value in v {
-                    data.extend_from_slice(&value.to_le_bytes());
-                }
-            }
-        }
-
+    pub(crate) fn _compress(v: Vec<i64>, data_size: DataSize) -> Self {
         SizeCompressor {
-            data,
+            data: narrow(&v, data_size, 0),
             data_size,
         }
     }
+}
+
+/// Stores `value - center` for every value, `width` bytes each, little-endian.
+///
+/// The buffer is allocated at its final size and filled through `zip`, so the loop has no
+/// capacity or bounds checks and vectorizes.
+fn narrow(v: &[i64], width: DataSize, center: i64) -> Vec<u8> {
+    // Truncating to the width keeps the same low bits whether the subtraction wraps at 64 bits
+    // or at the original width, so plain i64 arithmetic is enough.
+    let mut data = vec![0u8; v.len() * width as usize];
+    match width {
+        DataSize::I8 => {
+            for (out, &value) in data.iter_mut().zip(v) {
+                *out = value.wrapping_sub(center) as u8;
+            }
+        }
+        DataSize::I16 => {
+            for (out, &value) in data.as_chunks_mut::<2>().0.iter_mut().zip(v) {
+                *out = (value.wrapping_sub(center) as i16).to_le_bytes();
+            }
+        }
+        DataSize::I32 => {
+            for (out, &value) in data.as_chunks_mut::<4>().0.iter_mut().zip(v) {
+                *out = (value.wrapping_sub(center) as i32).to_le_bytes();
+            }
+        }
+        DataSize::I64 => {
+            for (out, &value) in data.as_chunks_mut::<8>().0.iter_mut().zip(v) {
+                *out = value.wrapping_sub(center).to_le_bytes();
+            }
+        }
+    }
+    data
+}
+
+/// Reads the signed value at `index` from values stored `width` bytes each, or `None` if
+/// `index` is past the end.
+///
+/// Indexing the fixed-size chunks makes one bounds check, which also serves as the length check.
+#[inline(always)]
+fn read_value(data: &[u8], width: DataSize, index: usize) -> Option<i64> {
+    Some(match width {
+        DataSize::I8 => i64::from(*data.get(index)? as i8),
+        DataSize::I16 => i64::from(i16::from_le_bytes(*data.as_chunks::<2>().0.get(index)?)),
+        DataSize::I32 => i64::from(i32::from_le_bytes(*data.as_chunks::<4>().0.get(index)?)),
+        DataSize::I64 => i64::from_le_bytes(*data.as_chunks::<8>().0.get(index)?),
+    })
 }
 
 impl Compressor for SizeCompressor {
@@ -207,39 +210,7 @@ impl Compressor for SizeCompressor {
     }
 
     fn get(&self, index: usize) -> Option<i64> {
-        if index >= self.len() {
-            return None;
-        }
-        let value = match self.data_size {
-            DataSize::I8 => self.data[index] as i8 as i64,
-            DataSize::I16 => {
-                let real_index = index * DataSize::I16 as usize;
-                let val = i16::from_le_bytes(
-                    self.data[real_index..(real_index + DataSize::I16 as usize)]
-                        .try_into()
-                        .unwrap(),
-                );
-                val as i64
-            }
-            DataSize::I32 => {
-                let real_index = index * DataSize::I32 as usize;
-                let val = i32::from_le_bytes(
-                    self.data[real_index..(real_index + DataSize::I32 as usize)]
-                        .try_into()
-                        .unwrap(),
-                );
-                val as i64
-            }
-            DataSize::I64 => {
-                let real_index = index * DataSize::I64 as usize;
-                i64::from_le_bytes(
-                    self.data[real_index..(real_index + DataSize::I64 as usize)]
-                        .try_into()
-                        .unwrap(),
-                )
-            }
-        };
-        Some(value)
+        read_value(&self.data, self.data_size, index)
     }
 
     fn memory_size(&self) -> usize {
@@ -286,29 +257,29 @@ impl Compressor for SizeCompressor {
         let bytes = &self.data[start * w..(start + n) * w];
         match self.data_size {
             DataSize::I8 => {
-                for (index, val) in bytes.iter().enumerate() {
-                    out[index] = *val as i8 as i64;
+                for (o, val) in out[..n].iter_mut().zip(bytes) {
+                    *o = *val as i8 as i64;
                 }
                 bytes.len()
             },
             DataSize::I16 => {
                 let (src, _) = bytes.as_chunks::<2>();
-                for (index, val) in src.iter().enumerate() {
-                    out[index] = i16::from_le_bytes(*val) as i64;
+                for (o, val) in out[..n].iter_mut().zip(src) {
+                    *o = i16::from_le_bytes(*val) as i64;
                 }
                 src.len()
             },
             DataSize::I32 => {
                 let (src, _) = bytes.as_chunks::<4>();
-                for (index, val) in src.iter().enumerate() {
-                    out[index] = i32::from_le_bytes(*val) as i64;
+                for (o, val) in out[..n].iter_mut().zip(src) {
+                    *o = i32::from_le_bytes(*val) as i64;
                 }
                 src.len()
             },
             DataSize::I64 => {
                 let (src, _) = bytes.as_chunks::<8>();
-                for (index, val) in src.iter().enumerate() {
-                    out[index] = i64::from_le_bytes(*val);
+                for (o, val) in out[..n].iter_mut().zip(src) {
+                    *o = i64::from_le_bytes(*val);
                 }
                 src.len()
             }
@@ -335,37 +306,8 @@ impl OffsetCompressor {
     }
 
     pub(crate) fn _compress(v: Vec<i64>, center: i64, max_delta_from_center: DataSize) -> Self {
-        let cap = match max_delta_from_center {
-            DataSize::I8 => v.len(),
-            DataSize::I16 => size_of::<i16>() * v.len(),
-            DataSize::I32 => size_of::<i32>() * v.len(),
-            DataSize::I64 => size_of::<i64>() * v.len(),
-        };
-
-        let mut compressed_data: Vec<u8> = Vec::with_capacity(cap);
-
-        for value in v.into_iter() {
-            // Truncating to the delta width below keeps the same low bits whether the subtraction
-            // wraps at 64 bits or at the original width, so plain i64 arithmetic is enough.
-            let transformed_value = value.wrapping_sub(center);
-            match max_delta_from_center {
-                DataSize::I8 => {
-                    compressed_data.extend_from_slice(&(transformed_value as i8).to_le_bytes());
-                }
-                DataSize::I16 => {
-                    compressed_data.extend_from_slice(&(transformed_value as i16).to_le_bytes());
-                }
-                DataSize::I32 => {
-                    compressed_data.extend_from_slice(&(transformed_value as i32).to_le_bytes());
-                }
-                DataSize::I64 => {
-                    compressed_data.extend_from_slice(&transformed_value.to_le_bytes());
-                }
-            }
-        }
-
         OffsetCompressor {
-            data: compressed_data,
+            data: narrow(&v, max_delta_from_center, center),
             data_size: max_delta_from_center,
             center,
         }
@@ -392,40 +334,9 @@ impl Compressor for OffsetCompressor {
     }
 
     fn get(&self, index: usize) -> Option<i64> {
-        if index >= self.len() {
-            return None;
-        }
-        let transformed_value = match self.data_size {
-            DataSize::I8 => self.data[index] as i8 as i64,
-            DataSize::I16 => {
-                let real_index = index * DataSize::I16 as usize;
-                i16::from_le_bytes(
-                    self.data[real_index..(real_index + DataSize::I16 as usize)]
-                        .try_into()
-                        .unwrap(),
-                ) as i64
-            }
-            DataSize::I32 => {
-                let real_index = index * DataSize::I32 as usize;
-                i32::from_le_bytes(
-                    self.data[real_index..(real_index + DataSize::I32 as usize)]
-                        .try_into()
-                        .unwrap(),
-                ) as i64
-            }
-            DataSize::I64 => {
-                let real_index = index * DataSize::I64 as usize;
-                i64::from_le_bytes(
-                    self.data[real_index..(real_index + DataSize::I64 as usize)]
-                        .try_into()
-                        .unwrap(),
-                )
-            }
-        };
-
         // The center is the midpoint of min and max, so delta + center is exactly the original
         // value; no wrapping at the original width is needed.
-        Some(transformed_value.wrapping_add(self.center))
+        read_value(&self.data, self.data_size, index).map(|delta| delta.wrapping_add(self.center))
     }
 
     fn memory_size(&self) -> usize {
@@ -476,26 +387,26 @@ impl Compressor for OffsetCompressor {
         let bytes = &self.data[start * w..(start + n) * w];
         match self.data_size {
             DataSize::I8 => {
-                for (index, val) in bytes.iter().enumerate() {
-                    out[index] = (*val as i8 as i64).wrapping_add(self.center);
+                for (o, val) in out[..n].iter_mut().zip(bytes) {
+                    *o = (*val as i8 as i64).wrapping_add(self.center);
                 }
             },
             DataSize::I16 => {
                 let (src, _) = bytes.as_chunks::<2>();
-                for (index, val) in src.iter().enumerate() {
-                    out[index] = (i16::from_le_bytes(*val) as i64).wrapping_add(self.center);
+                for (o, val) in out[..n].iter_mut().zip(src) {
+                    *o = (i16::from_le_bytes(*val) as i64).wrapping_add(self.center);
                 }
             },
             DataSize::I32 => {
                 let (src, _) = bytes.as_chunks::<4>();
-                for (index, val) in src.iter().enumerate() {
-                    out[index] = (i32::from_le_bytes(*val) as i64).wrapping_add(self.center);
+                for (o, val) in out[..n].iter_mut().zip(src) {
+                    *o = (i32::from_le_bytes(*val) as i64).wrapping_add(self.center);
                 }
             },
             DataSize::I64 => {
                 let (src, _) = bytes.as_chunks::<8>();
-                for (index, val) in src.iter().enumerate() {
-                    out[index] = i64::from_le_bytes(*val).wrapping_add(self.center);
+                for (o, val) in out[..n].iter_mut().zip(src) {
+                    *o = i64::from_le_bytes(*val).wrapping_add(self.center);
                 }
             }
         }
@@ -505,6 +416,105 @@ impl Compressor for OffsetCompressor {
 
 
 impl DictionaryCompressor {
+    /// The most distinct values with which a dictionary could still be smaller than storing
+    /// `len` values at `offset_width` bytes each, or `None` if no dictionary can be.
+    ///
+    /// A dictionary is only used when fewer than half of the values are distinct, because
+    /// reading through the table is slower than reading a value directly.
+    fn max_useful_distinct(len: usize, offset_width: DataSize) -> Option<usize> {
+        // The index must be narrower than the offset width: with an equal width, the table alone
+        // makes the dictionary larger. An index is at least 1 byte, so 1-byte values never qualify.
+        let by_index_width = match offset_width {
+            DataSize::I8 => return None,
+            DataSize::I16 => 1 << 8,
+            DataSize::I32 => 1 << 16,
+            // A `ValueIndex` numbers at most `u32::MAX` values.
+            DataSize::I64 => u32::MAX as usize,
+        };
+        // The table costs 8 bytes per value and must fit in the bytes that the 1-byte-or-wider
+        // indices save: distinct * 8 < len * (offset_width - 1).
+        let by_table_size = (len * (offset_width as usize - 1)).saturating_sub(1) / size_of::<i64>();
+        let by_uniqueness = (len / 2).saturating_sub(1);
+        Some(by_index_width.min(by_table_size).min(by_uniqueness)).filter(|&n| n > 0)
+    }
+
+    /// About how many distinct values `v` has, or `None` if it clearly has more than
+    /// `max_distinct`. The result sizes the hash table that `index_in_place` starts with.
+    ///
+    /// With narrow values, the limit is at most 256 and `index_in_place` reaches it quickly, so
+    /// no estimate is made. With wider values, an estimate avoids building a large hash table
+    /// for data that cannot use a dictionary.
+    fn expected_distinct(v: &[i64], offset_width: DataSize, max_distinct: usize) -> Option<usize> {
+        if offset_width <= DataSize::I16 {
+            return Some(max_distinct);
+        }
+        let mut hll = HyperLogLog::new(12);
+        for &value in v {
+            hll.insert(value);
+        }
+        let estimate = hll.estimate();
+        // With 4,096 registers the estimate is usually within 2%. Leave room so that data just
+        // under the limit is still counted exactly, and so the table rarely has to grow.
+        (estimate <= max_distinct + max_distinct / 8).then(|| (estimate + estimate / 16).min(max_distinct))
+    }
+
+    /// Replaces every value in `v` with its index in the returned table, in order of first
+    /// appearance. If `v` has more than `max_distinct` distinct values, puts the values back and
+    /// returns `None`.
+    /// The table starts with room for `expected` values and grows if there are more.
+    fn index_in_place(v: &mut [i64], max_distinct: usize, expected: usize) -> Option<ValueIndex> {
+        let mut lookup = ValueIndex::with_capacity(expected);
+        for i in 0..v.len() {
+            match lookup.insert(v[i]) {
+                Some(index) if lookup.len() <= max_distinct => v[i] = i64::from(index),
+                _ => {
+                    Self::restore(&mut v[..i], &lookup);
+                    return None;
+                }
+            }
+        }
+        Some(lookup)
+    }
+
+    /// Undoes `index_in_place`: replaces each index in `indices` with its value.
+    fn restore(indices: &mut [i64], lookup: &ValueIndex) {
+        let values = lookup.values();
+        for slot in indices {
+            *slot = values[*slot as usize];
+        }
+    }
+
+    /// Builds the encoding from the output of `index_in_place`.
+    fn from_indices(indices: Vec<i64>, lookup: ValueIndex, index_size: IndexSize) -> Self {
+        let mut data = vec![0u8; indices.len() * index_size as usize];
+        match index_size {
+            IndexSize::U8 => {
+                for (out, &index) in data.iter_mut().zip(&indices) {
+                    *out = index as u8;
+                }
+            }
+            IndexSize::U16 => {
+                for (out, &index) in data.as_chunks_mut::<2>().0.iter_mut().zip(&indices) {
+                    *out = (index as u16).to_le_bytes();
+                }
+            }
+            IndexSize::U32 => {
+                for (out, &index) in data.as_chunks_mut::<4>().0.iter_mut().zip(&indices) {
+                    *out = (index as u32).to_le_bytes();
+                }
+            }
+            // Indices are at most u32::MAX - 1, so a 4-byte index always fits.
+            IndexSize::U64 => unreachable!("a ValueIndex never holds more than u32::MAX values"),
+        }
+        // Free the input before `into_values` may reallocate the table.
+        drop(indices);
+        DictionaryCompressor {
+            data,
+            unique_values: lookup.into_values(),
+            index_size,
+        }
+    }
+
     /// The largest index in `indices`, or `None` if there are no indices.
     fn largest_index(indices: &[u8], index_size: IndexSize) -> Option<u64> {
         match index_size {
@@ -515,108 +525,35 @@ impl DictionaryCompressor {
         }
     }
 
-    pub(crate) fn _compress(v: Vec<i64>, unique_count_estimation: usize) -> Self {
-        if v.is_empty() {
-            return DictionaryCompressor {
-                data: vec![],
-                unique_values: vec![],
-                index_size: IndexSize::U8,
-            };
-        }
-        let mut lookup: HashMap<i64, usize> = HashMap::with_capacity(unique_count_estimation);
-        let mut index = 0usize;
-        for &value in v.iter() {
-            lookup.entry(value).or_insert_with(|| {
-                let idx = index;
-                index += 1;
-                idx
-            });
-        }
-
-        let mut unique_values = vec![0i64; lookup.len()];
-        for (&k, &v) in &lookup {
-            unique_values[v] = k;
-        }
-
-        let data_size = IndexSize::calculate(unique_values.len() - 1);
-        let mut data: Vec<u8> = Vec::with_capacity(v.len() * data_size as usize);
-        match data_size {
-            IndexSize::U8 => {
-                for value in v.into_iter() {
-                    let index = lookup[&value];
-                    data.push(index as u8);
-                }
+    /// Builds a dictionary whatever its size. Returns `v` unchanged if it has more distinct
+    /// values than a `u32` index can number.
+    pub(crate) fn _compress(mut v: Vec<i64>) -> Result<Self, Vec<i64>> {
+        match Self::index_in_place(&mut v, u32::MAX as usize, 0) {
+            Some(lookup) => {
+                let index_size = IndexSize::calculate(lookup.len().saturating_sub(1));
+                Ok(Self::from_indices(v, lookup, index_size))
             }
-            IndexSize::U16 => {
-                for value in v.into_iter() {
-                    let index = lookup[&value];
-                    data.extend_from_slice(&((index as u16).to_le_bytes()));
-                }
-            }
-            IndexSize::U32 => {
-                for value in v.into_iter() {
-                    let index = lookup[&value];
-                    data.extend_from_slice(&((index as u32).to_le_bytes()));
-                }
-            }
-            IndexSize::U64 => {
-                for value in v.into_iter() {
-                    let index = lookup[&value];
-                    data.extend_from_slice(&((index as u64).to_le_bytes()));
-                }
-            }
-        }
-
-        DictionaryCompressor {
-            data,
-            unique_values,
-            index_size: data_size,
+            None => Err(v),
         }
     }
 }
+
 impl Compressor for DictionaryCompressor {
     fn pack(v: Vec<i64>) -> Self {
-        Self::_compress(v, 0)
+        match Self::_compress(v) {
+            Ok(dictionary) => dictionary,
+            Err(_) => panic!("a Dictionary encoding holds at most u32::MAX distinct values"),
+        }
     }
 
     fn get(&self, index: usize) -> Option<i64> {
-        if index >= self.len() {
-            return None;
-        }
-        let value = match self.index_size {
-            IndexSize::U8 => {
-                let dict_index = self.data[index];
-                self.unique_values[dict_index as usize]
-            }
-            IndexSize::U16 => {
-                let real_index = index * IndexSize::U16 as usize;
-                let dict_index: u16 = u16::from_le_bytes(
-                    self.data[real_index..(real_index + IndexSize::U16 as usize)]
-                        .try_into()
-                        .unwrap(),
-                );
-                self.unique_values[dict_index as usize]
-            }
-            IndexSize::U32 => {
-                let real_index = index * IndexSize::U32 as usize;
-                let dict_index: u32 = u32::from_le_bytes(
-                    self.data[real_index..(real_index + IndexSize::U32 as usize)]
-                        .try_into()
-                        .unwrap(),
-                );
-                self.unique_values[dict_index as usize]
-            }
-            IndexSize::U64 => {
-                let real_index = index * IndexSize::U64 as usize;
-                let dict_index: u64 = u64::from_le_bytes(
-                    self.data[real_index..(real_index + IndexSize::U64 as usize)]
-                        .try_into()
-                        .unwrap(),
-                );
-                self.unique_values[dict_index as usize]
-            }
+        let dict_index = match self.index_size {
+            IndexSize::U8 => u64::from(*self.data.get(index)?),
+            IndexSize::U16 => u64::from(u16::from_le_bytes(*self.data.as_chunks::<2>().0.get(index)?)),
+            IndexSize::U32 => u64::from(u32::from_le_bytes(*self.data.as_chunks::<4>().0.get(index)?)),
+            IndexSize::U64 => u64::from_le_bytes(*self.data.as_chunks::<8>().0.get(index)?),
         };
-        Some(value)
+        Some(self.unique_values[dict_index as usize])
     }
 
     #[inline]
@@ -634,26 +571,26 @@ impl Compressor for DictionaryCompressor {
         let unique_values = &self.unique_values;
         match self.index_size {
             IndexSize::U8 => {
-                for (index, val) in bytes.iter().enumerate() {
-                    out[index] = unique_values[*val as usize];
+                for (o, val) in out[..n].iter_mut().zip(bytes) {
+                    *o = unique_values[*val as usize];
                 }
             },
             IndexSize::U16 => {
                 let (src, _) = bytes.as_chunks::<2>();
-                for (index, val) in src.iter().enumerate() {
-                    out[index] = unique_values[u16::from_le_bytes(*val) as usize];
+                for (o, val) in out[..n].iter_mut().zip(src) {
+                    *o = unique_values[u16::from_le_bytes(*val) as usize];
                 }
             },
             IndexSize::U32 => {
                 let (src, _) = bytes.as_chunks::<4>();
-                for (index, val) in src.iter().enumerate() {
-                    out[index] = unique_values[u32::from_le_bytes(*val) as usize];
+                for (o, val) in out[..n].iter_mut().zip(src) {
+                    *o = unique_values[u32::from_le_bytes(*val) as usize];
                 }
             },
             IndexSize::U64 => {
                 let (src, _) = bytes.as_chunks::<8>();
-                for (index, val) in src.iter().enumerate() {
-                    out[index] = unique_values[u64::from_le_bytes(*val) as usize];
+                for (o, val) in out[..n].iter_mut().zip(src) {
+                    *o = unique_values[u64::from_le_bytes(*val) as usize];
                 }
             }
         }
@@ -860,7 +797,7 @@ mod tests {
         let compressed_data_memory_footprint = compressor.memory_size();
         assert_eq!(
             compressed_data_memory_footprint,
-            size_of::<DictionaryCompressor>() + 12 + (2 * DataSize::I64 as usize) as usize
+            size_of::<DictionaryCompressor>() + 12 + 2 * DataSize::I64 as usize
         );
         let uncompressed_data_memory_footprint = data.len() * DataSize::I64 as usize;
         assert!(compressed_data_memory_footprint < uncompressed_data_memory_footprint);
@@ -926,11 +863,8 @@ mod tests {
             "Expected Dictionary compressor, but a different strategy was chosen!"
         );
 
-        for index in 0..compressed_vec.len() {
-            assert_eq!(
-                compressed_vec.get(index),
-                Some(data_for_dictionary_compressor[index])
-            );
+        for (index, &value) in data_for_dictionary_compressor.iter().enumerate() {
+            assert_eq!(compressed_vec.get(index), Some(value));
         }
     }
 
@@ -954,8 +888,8 @@ mod tests {
             "Expected Offset compressor, but a different strategy was chosen!"
         );
 
-        for index in 0..compressed_vec.len() {
-            assert_eq!(compressed_vec.get(index), Some(data_for_offset_compressor[index]));
+        for (index, &value) in data_for_offset_compressor.iter().enumerate() {
+            assert_eq!(compressed_vec.get(index), Some(value));
         }
     }
 
@@ -972,8 +906,8 @@ mod tests {
             "Expected Size compressor, but a different strategy was chosen!"
         );
 
-        for index in 0..compressed_vec.len() {
-            assert_eq!(compressed_vec.get(index), Some(data_for_size_compression[index]));
+        for (index, &value) in data_for_size_compression.iter().enumerate() {
+            assert_eq!(compressed_vec.get(index), Some(value));
         }
     }
 
@@ -1044,8 +978,8 @@ mod tests {
 
     #[test]
     fn test_skewed_data_routes_to_offset() {
-        // The mean (~49) put the 250 outlier 201 away, forcing I16; the midpoint keeps every
-        // delta within I8.
+        // Size needs 2 bytes because 250 > i8::MAX, but the range is only 250, so Offset (centered
+        // on the midpoint, 125) keeps every delta within 1 byte.
         let mut data: Vec<i64> = (0..10_000i64).map(|i| (i * 37) % 100).collect();
         data.push(250);
         let compressed_vec = Shrewd::pack(data.clone());
@@ -1322,5 +1256,83 @@ mod tests {
         assert_round_trip(compressor, &dictionary_data, "Shrewd Dictionary");
 
         assert_round_trip(Shrewd::pack(vec![]), &[], "Shrewd empty");
+    }
+
+    /// The encoding `pack` should choose, found by building all three and comparing their
+    /// exact sizes: the smallest, with a dictionary only when fewer than half of the values are
+    /// distinct, and Size over Offset when they are the same size.
+    fn smallest_encoding(data: &[i64]) -> CompressorType {
+        let heap = |bytes: usize, value_size: usize| bytes - value_size;
+        let size = SizeCompressor::pack(data.to_vec());
+        let size_bytes = heap(size.memory_size(), size_of_val(&size));
+        let offset = OffsetCompressor::pack(data.to_vec());
+        let offset_bytes = heap(offset.memory_size(), size_of_val(&offset));
+        let dictionary = DictionaryCompressor::pack(data.to_vec());
+        let dictionary_bytes = heap(dictionary.memory_size(), size_of_val(&dictionary));
+        let plain_bytes = size_bytes.min(offset_bytes);
+        if dictionary.unique_values.len() < data.len() / 2 && dictionary_bytes < plain_bytes {
+            CompressorType::Dictionary
+        } else if offset_bytes < size_bytes {
+            CompressorType::Offset
+        } else {
+            CompressorType::Size
+        }
+    }
+
+    #[test]
+    fn test_pack_chooses_the_smallest_encoding() {
+        let far = 1i64 << 40;
+        let cases: Vec<(&str, Vec<i64>)> = vec![
+            ("1-byte values", (0..1000).map(|x| x % 100).collect()),
+            ("1-byte offsets, few distinct", (0..1000).map(|x| far + x % 3).collect()),
+            ("2-byte offsets, 256 distinct", (0..4096).map(|x| far + (x % 256) * 200).collect()),
+            ("2-byte offsets, 257 distinct", (0..4096).map(|x| far + (x % 257) * 200).collect()),
+            ("2-byte offsets, all distinct", (0..4096).map(|x| far + x * 13).collect()),
+            ("2-byte offsets, table too large", (0..600).map(|x| far + (x % 200) * 300).collect()),
+            ("4-byte offsets, 300 distinct", (0..10_000).map(|x| far + (x % 300) * 1_000_000).collect()),
+            ("4-byte offsets, 70,000 distinct", (0..200_000).map(|x| far + (x % 70_000) * 50_000).collect()),
+            ("8-byte values, 16 distinct", (0..10_000).map(|x| (x % 16 - 8) * 1_000_000_000_000_000).collect()),
+            ("8-byte values, many distinct", (0..100_000).map(|x| (x % 12_500) << 33).collect()),
+            ("8-byte values, all distinct", (0..10_000).map(|x: i64| x.wrapping_mul(0x9E3779B97F4A7C15u64 as i64)).collect()),
+            ("half distinct", (0..1000).map(|x| (x % 500) << 40).collect()),
+            ("just under half distinct", (0..1000).map(|x| (x % 499) << 40).collect()),
+            ("one value", vec![i64::MIN]),
+            ("two values", vec![i64::MIN, i64::MAX]),
+        ];
+        for (label, data) in cases {
+            let packed = Shrewd::pack(data.clone());
+            assert_eq!(packed.compressor_type(), smallest_encoding(&data), "{label}");
+            // A dictionary that was tried and turned down must leave the values intact.
+            assert_eq!(packed.iter().collect::<Vec<_>>(), data, "{label}: values");
+        }
+    }
+
+    #[test]
+    fn test_iter_skips_without_decoding() {
+        let data: Vec<i64> = (0..1000).map(|x| x * 3 - 700).collect();
+        let packed = Shrewd::pack(data.clone());
+        for n in [0, 1, BLOCK_SIZE - 1, BLOCK_SIZE, BLOCK_SIZE + 1, 999, 1000, usize::MAX] {
+            assert_eq!(packed.iter().nth(n), data.get(n).copied(), "nth({n})");
+            assert_eq!(packed.iter().skip(n).collect::<Vec<_>>(), data.iter().copied().skip(n).collect::<Vec<_>>(), "skip({n})");
+        }
+        // Skipping from inside a block that is already decoded.
+        let mut iter = packed.iter();
+        assert_eq!(iter.next(), Some(data[0]));
+        assert_eq!(iter.nth(5), Some(data[6]));
+        assert_eq!(iter.nth(BLOCK_SIZE * 3), Some(data[7 + BLOCK_SIZE * 3]));
+        assert_eq!(iter.len(), data.len() - 8 - BLOCK_SIZE * 3);
+        assert_eq!(iter.clone().count(), iter.len());
+        assert_eq!(iter.clone().last(), data.last().copied());
+        assert_eq!(iter.nth(usize::MAX), None);
+        assert_eq!(iter.next(), None);
+
+        assert_eq!(packed.iter().count(), 1000);
+        assert_eq!(packed.iter().last(), Some(data[999]));
+        let empty = Shrewd::pack(vec![]);
+        assert_eq!(empty.iter().last(), None);
+        assert_eq!(empty.iter().count(), 0);
+        #[allow(clippy::iter_nth_zero)] // `nth` is overridden, so it is tested directly
+        let first = empty.iter().nth(0);
+        assert_eq!(first, None);
     }
 }

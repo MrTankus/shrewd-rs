@@ -49,6 +49,8 @@ impl Rng {
 
 pub trait Dataset {
     const STRATEGY: &'static str;
+    /// Name shown in reports; differs from `STRATEGY` when two datasets share a strategy.
+    const LABEL: &'static str = Self::STRATEGY;
     /// Bytes each element takes once packed, used to size the equal-memory benchmarks.
     const PACKED_BYTES_PER_ELEMENT: usize;
 
@@ -93,6 +95,27 @@ impl Dataset for Dictionary {
 
     fn value(rng: &mut Rng) -> i64 {
         (rng.below(16) as i64 - 8) * 1_000_000_000_000_000
+    }
+}
+
+/// Widely spread i64 values drawn from `len / 8` choices, so nearly that many are distinct:
+/// the dictionary table is large, which the 16-value `Dictionary` dataset never exercises.
+/// Values come from `generate` only: `value` alone does not know the length.
+pub struct ManyDistinct;
+
+impl Dataset for ManyDistinct {
+    const STRATEGY: &'static str = "Dictionary";
+    const LABEL: &'static str = "ManyDist";
+    const PACKED_BYTES_PER_ELEMENT: usize = 3;
+
+    fn value(_rng: &mut Rng) -> i64 {
+        unreachable!("ManyDistinct values depend on the length; use generate")
+    }
+
+    fn generate(len: usize) -> Vec<i64> {
+        let mut rng = Rng::new(0x5EED ^ len as u64);
+        let choices = (len / 8).max(1) as u64;
+        (0..len).map(|_| (rng.below(choices) as i64) << 33).collect()
     }
 }
 
@@ -178,6 +201,8 @@ impl Subject for Vec<i64> {
         n
     }
 
+    // The benchmark measures `collect` itself, so `to_vec` would measure something else.
+    #[allow(clippy::iter_cloned_collect)]
     fn collect(&self) -> Vec<i64> {
         self.iter().copied().collect()
     }

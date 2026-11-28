@@ -1,6 +1,6 @@
 //! `shrewd-rs` stores a `Vec<i64>` in a smaller form that you can still read by index.
 //!
-//! Call [`Shrewd::pack`] with your values. It looks at the data once and picks one of three
+//! Call [`Shrewd::pack`] with your values. It measures the data and picks the smallest of three
 //! encodings:
 //!
 //! * **Size** stores every value in the smallest whole-byte width that fits all of them
@@ -8,7 +8,8 @@
 //! * **Offset** stores each value as its distance from the middle of the range, which works well
 //!   when the values sit in a narrow band far from zero.
 //! * **Dictionary** stores each distinct value once, plus a small index for every element. It is
-//!   used when there are few distinct values.
+//!   only used when fewer than half of the values are distinct, because reading through the
+//!   table is slower than reading a value directly.
 //!
 //! Every element keeps a fixed position, so reading one element by index takes the same time
 //! no matter where it is.
@@ -24,6 +25,8 @@
 //! ```
 //!
 //! The crate has no dependencies and contains no `unsafe` code.
+
+#![forbid(unsafe_code)]
 
 mod shrewd;
 

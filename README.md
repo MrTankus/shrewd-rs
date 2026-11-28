@@ -1,6 +1,6 @@
 # shrewd 🦊
 
-`shrewd` stores a `Vec<i64>` in 2–8× less memory and still lets you read any element by index. It looks at your data once, picks the most compact of three encodings, and keeps every value at a fixed position, so a lookup is a single memory read.
+`shrewd` stores a `Vec<i64>` in 2–8× less memory and still lets you read any element by index. It looks at your data, picks the most compact of three encodings, and keeps every value at a fixed position, so a lookup reads one known place in memory (plus one table read for data with few distinct values).
 
 The trade-off: each read costs a little more CPU work than reading a `Vec<i64>`, in exchange for much less memory. When the memory saving changes where your data lives (in a faster cache level, or in RAM instead of on disk), `shrewd` is faster than a `Vec<i64>` as well as smaller. When it doesn't, a `Vec<i64>` is faster.
 
@@ -22,19 +22,19 @@ No dependencies, no `unsafe` code.
 
 **A good fit:**
 
-* **Large read-only lookup tables** read by index, such as ID mappings, per-entity attributes, or the integer columns of a data snapshot. With 262,144 values, a lookup takes 4.2–4.7 ns instead of 10.3 ns, because the smaller table still fits in the CPU cache.
+* **Large read-only lookup tables** read by index, such as ID mappings, per-entity attributes, or the integer columns of a data snapshot. Once a `Vec<i64>` outgrows a cache level that the smaller `shrewd` copy still fits in, lookups are about 2× faster.
 * **Caches and datasets limited by RAM.** 1 GiB holds 537 million to 1.07 billion values instead of 134 million.
 * **Chunks and partitions in columnar storage.** A column that needs 64 bits across a whole table is often narrow inside one partition: timestamps in milliseconds in a 1-minute partition take 2 bytes instead of 8.
-* **Bulk reads of data that does not fit in the cache.** With 67 million values, copying values out takes 0.04–0.05 ns per value instead of 0.20 ns (when built for the target CPU).
+* **Bulk reads of data that does not fit in the cache.** Reading 1–2 bytes per value instead of 8 makes copying values out 3.5–6× faster (when built for the target CPU).
 * **Storing and sending data.** The serialized form is as small as the data in memory, and the same on every platform.
 
 **Not a good fit:**
 
-* **Data that fits in the cache and is mostly scanned.** A `Vec<i64>` loop uses SIMD and is faster (0.09 ns per value against 0.18–0.42 ns).
+* **Data that fits in the cache and is mostly scanned.** A `Vec<i64>` loop uses SIMD and is 2.3–5× faster.
 * **Data that changes.** `shrewd` is read-only once packed.
 * **Ranges you know when writing the code.** If all values fit in an `i16`, a `Vec<i16>` gives the same saving with no decoding at all.
 
-The full measurements behind these numbers are in Performance below.
+The ratios come from one machine; see Performance below for a summary and [BENCHMARKS.md](BENCHMARKS.md) for the full measurements.
 
 ---
 
@@ -81,7 +81,7 @@ There are three ways to build one. All of them take ownership of the input, beca
 
 | You have… | Use | Notes |
 | :--- | :--- | :--- |
-| A `Vec<i64>` | `Shrewd::pack(values)` or `values.into()` | The vector is moved in and freed while the result is built, so you never hold two full copies. |
+| A `Vec<i64>` | `Shrewd::pack(values)` or `values.into()` | The vector is moved in and freed once the result is built, so you never hold two full copies of the input. |
 | An iterator of `i64` | `iter.collect::<Shrewd>()` | The values are collected into a temporary `Vec<i64>` first, then packed. |
 | A slice (`&[i64]`) | `Shrewd::pack(slice.to_vec())` | There is no direct conversion from a slice, so the copy is visible in your code. |
 
@@ -111,7 +111,8 @@ assert_eq!(squares.get(9), Some(81));
 | Read one element | `get(i)` | `Some(value)` or `None` past the end. Never panics on any index. |
 | Loop over everything | `for v in &packed` | Easiest. Decodes 64 values at a time behind the scenes. |
 | Sum, fold or reduce over everything | `packed.iter().fold(...)`, `.sum()`, `.for_each(...)` | Faster than a `for` loop, because it decodes whole blocks without per-value overhead. |
-| The same, as fast as possible on a desktop CPU | `packed.iter_buffered::<1024>().fold(...)` | Larger blocks. See Performance Tips. |
+| The same, as fast as possible on a desktop CPU | `packed.iter_buffered::<1024>().fold(...)` | Larger blocks. Only faster when built for the target CPU; see Performance Tips. |
+| Skip ahead | `packed.iter().skip(n)`, `.nth(n)` | Skipped values are not decoded, so this takes the same time for any `n`. `count()` and `last()` don't decode the skipped values either. |
 | Decode a range into your own buffer | `packed.decode_into(start, &mut buf)` | No allocation. Returns how many values were written. |
 | Get a plain `Vec<i64>` back | `packed.iter().collect::<Vec<_>>()` | One exact-size allocation, but 8 bytes per value again. |
 
@@ -195,26 +196,28 @@ fn round_trip() -> Result<(), DecodeError> {
 
 ## 🛠 How It Works
 
-`Shrewd::pack` makes one pass over the input to find the minimum, the maximum and an estimate of the number of distinct values (using HyperLogLog), then picks the encoding that uses the least memory:
+`Shrewd::pack` makes one pass over the input to find the minimum and the maximum. That alone decides between `Size` and `Offset`. Only when a dictionary could still be smaller does it go on to count the distinct values: exactly, stopping as soon as there are too many. When the range needs more than 2 bytes, it first estimates the count (using HyperLogLog), so data with many distinct values never builds a large table. It then picks the encoding that uses the least memory, with one exception: `Dictionary` is only used when fewer than half of the values are distinct, because reading through its table is slower.
+
+The encodings:
 
 | Encoding | How it works | Best for | Stored as |
 | :--- | :--- | :--- | :--- |
 | **`Size`** | Truncation | Numbers that are simply small (ages, months, small IDs). | The narrowest of `i8`, `i16`, `i32`, `i64` that fits every value. |
 | **`Offset`** | Midpoint offset (frame of reference) | Values in a narrow band anywhere on the number line (sensor readings, timestamps, IDs near a large base). | Each value minus the midpoint of the minimum and maximum, in the narrowest signed width that fits the range. |
-| **`Dictionary`** | Palette encoding | Few distinct values, however large (status codes, categories). | A table of the distinct values, plus a `u8`/`u16`/`u32`/`u64` index per element. |
+| **`Dictionary`** | Palette encoding | Few distinct values, however large (status codes, categories). | A table of the distinct values, plus a `u8`/`u16`/`u32` index per element. |
 
 `compressor_type()` tells you which one was chosen. It prints as its name, so it works directly in logs. The choice cannot be set by the caller.
 
 **Guarantees:**
 
 * **Every `i64` value round-trips exactly,** from `i64::MIN` to `i64::MAX`.
-* **No hidden copies.** Peak memory while packing is the input, plus the output, plus a 4 KiB estimator. `memory_size()` reports the exact footprint, and the benchmark suite checks it against an allocator counter.
+* **No hidden copies.** Peak memory while packing is the input plus the output. When the range needs 2 bytes or more, `pack` also builds a temporary lookup table of 8–16 bytes per distinct value (at least 4 KiB); with a 2-byte range it stops at 257 values. When the range needs more than 2 bytes, it also uses a 4 KiB estimator, and builds the table only if the estimate allows a dictionary. `memory_size()` reports the exact footprint, and the benchmark suite checks it against an allocator counter.
 * **No vtable on the read path.** `Shrewd` wraps a private `enum` instead of a `Box<dyn Trait>`.
 * **No `unsafe` code and no dependencies.** Third-party crates are used only for tests and benchmarks.
 
 ### 🧭 Design Choices
 
-* **Whole-byte widths, on purpose.** Values are stored in 1, 2, 4 or 8 bytes, so every read is a single aligned load. Packing to the exact number of bits (as Parquet or FastLanes do) would save more space but make every read do more work.
+* **Whole-byte widths, on purpose.** Values and dictionary indices are stored in 1, 2, 4 or 8 bytes, so reading one is a single load with no bit shifting. Packing to the exact number of bits (as Parquet or FastLanes do) would save more space but make every read do more work.
 * **Compression of the bytes is left to you.** `shrewd` does the lightweight, random-access part. For storage or transfer, run a general-purpose compressor such as zstd or LZ4 over `to_bytes()` if you want the smallest size. Byte-aligned data suits these compressors well, because unused high bytes and repeated patterns are what they remove.
 * **Read-only.** A packed vector never changes, which keeps the encodings simple and every read free of locking or bookkeeping.
 
@@ -227,9 +230,9 @@ fn round_trip() -> Result<(), DecodeError> {
 * **Choose the read method by access pattern.** Use `get` for a few elements, `iter().fold` / `sum` / `for_each` for full scans, and `decode_into` for streaming with a fixed buffer. A plain `for` loop is convenient but slower, because it pulls values one at a time.
 * **Pick the iterator block size for your environment.**
   * `iter()` decodes 64 values at a time (512 bytes of stack), which is safe on small embedded stacks and cheap to start.
-  * On desktop and server CPUs built for the target CPU (below), `iter_buffered::<1024>()` makes `fold`-style scans up to about 5× faster. It takes 8 KiB of stack and is slower to start, so keep `iter()` for short reads such as `take` or `find`.
+  * On desktop and server CPUs built for the target CPU (below), `iter_buffered::<1024>()` makes `fold`-style scans 1.5–1.7× faster. In a default build it is slightly slower than `iter()`. It takes 8 KiB of stack and is slower to start, so keep `iter()` for short reads such as `take` or `find`.
   * A block size of 0 does not compile.
-* **Build for your CPU when scan speed matters.** The decode loops auto-vectorize. With `-C target-cpu=native` (or a specific `-C target-cpu=...` for your deployment hardware), bulk decoding runs 3–4× faster than the baseline x86-64 build:
+* **Build for your CPU when scan speed matters.** The decode loops auto-vectorize. With `-C target-cpu=native` (or a specific `-C target-cpu=...` for your deployment hardware), bulk decoding of `Size` and `Offset` data runs 4–5× faster than the baseline x86-64 build. `Dictionary` data gains little, because every value needs a lookup in its table:
   ```sh
   RUSTFLAGS="-C target-cpu=native" cargo build --release
   ```
@@ -243,31 +246,33 @@ fn round_trip() -> Result<(), DecodeError> {
   panic = "abort"
   ```
 
-### Results by Use Case
+### Speed Compared with `Vec<i64>`
 
-Measured on one machine (AMD Ryzen 9 9900X: 48 KiB L1, 1 MiB L2, 32 MiB L3, rustc 1.98). Treat them as a guide and run the benchmarks on your own hardware. Where a cell shows a range, it covers the three benchmark datasets (see Benchmark Details).
+A rough summary of the measurements. Timings depend on the machine and the build. [BENCHMARKS.md](BENCHMARKS.md) has the full tables, the machine they were measured on, and how to run them yourself.
 
-**Large read-only lookup tables.** Because the `shrewd` copy is smaller, it stays in a faster cache level for longer, so lookups are faster once the table outgrows the cache. Time per lookup, default release build:
+| Situation | `shrewd` compared with `Vec<i64>` |
+| :--- | :--- |
+| Random lookups, both fit in the same cache level | 1.1–2× slower (about 3 ns against 2.5 ns per lookup in L1) |
+| Random lookups, `shrewd` fits in a faster cache level than the `Vec<i64>` | about 2× faster (4.2–4.7 ns against 10.3 ns at 262,144 values) |
+| Random lookups in main memory | about the same for single lookups, about 1.2× slower for independent reads |
+| Full scans of data in the cache, default build | 2.3–5× slower (`iter().fold` is the fastest way to scan) |
+| Bulk reads from main memory, native build | 3.5–6× faster for `Size` and `Offset`, about the same for `Dictionary` |
+| `pack` | 1.7–3.0 G values/s for `Size` and `Offset`, 80–400 M values/s for `Dictionary` |
 
-| Values | `Vec<i64>` memory | `shrewd` memory | `Vec<i64>` single lookup | `shrewd` single lookup | `Vec<i64>` independent reads | `shrewd` independent reads |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4,096 | 32 KiB | 4–8 KiB | 2.5 ns | 2.7–3.2 ns | 0.7 ns | 1.3–1.6 ns |
-| 262,144 | 2 MiB | 256–512 KiB | 10.3 ns | 4.2–4.7 ns | 2.6 ns | 1.4–1.6 ns |
-| 4.2 M | 32 MiB | 4–8 MiB | 62 ns | 14–31 ns | 8.5 ns | 5.5–9.1 ns |
-| 67 M | 512 MiB | 64–128 MiB | 96 ns | 85–90 ns | 10.5 ns | 13.8–17.4 ns |
+### Memory
 
-A *single lookup* waits for each read before starting the next one, which is how most code reads a value and uses it. *Independent reads* let the CPU run many reads at the same time. Both include the cost of computing a random index.
+These numbers are exact: they follow from the encoding rules and are checked against an allocator counter, so they don't depend on the machine.
 
-**Caches and datasets limited by RAM.** Every value that stays in memory saves a trip to a database, a disk or the network, which costs far more than decoding. Number of values that fit in each amount of memory (exact allocator counts):
+**Values that fit in a given amount of memory:**
 
 | | `Vec<i64>` | Small numbers | Narrow band | Few distinct values |
 | :--- | ---: | ---: | ---: | ---: |
 | Bytes per value | 8 | 2 | 1 | 1 |
-| Number of elements in 48 KiB (L1) | 6,141 | 24,548 | 49,096 | 48,968 |
-| Number of elements in 1 MiB (L2) | 131,069 | 524,260 | 1,048,520 | 1,048,392 |
+| Number of elements in 48 KiB | 6,141 | 24,548 | 49,096 | 48,968 |
+| Number of elements in 1 MiB | 131,069 | 524,260 | 1,048,520 | 1,048,392 |
 | Number of elements in 1 GiB | 134 M | 537 M | 1.07 B | 1.07 B |
 
-How many bytes a value needs depends on your data: it is the smallest whole-byte width that fits the range (or the number of distinct values). Data gets no saving only when it has many distinct values and a range wider than about 4.3 billion (2³²), such as hashes.
+The three datasets are described in [BENCHMARKS.md](BENCHMARKS.md#datasets). How many bytes a value needs depends on your data: it is the smallest whole-byte width that fits the range (or the number of distinct values). Data gets no saving only when it has many distinct values and a range wider than about 4.3 billion (2³²), such as hashes.
 
 **Chunks and partitions in columnar storage.** Columnar file formats and databases load and spill data in chunks, usually per partition. `shrewd` stores each chunk relative to the middle of its own range, so a column that is wide across the table but narrow inside a partition packs well:
 
@@ -279,98 +284,13 @@ How many bytes a value needs depends on your data: it is the smallest whole-byte
 | IDs in a range partition of 200 IDs | 200 | 1 |
 | The partition key column itself | 1 distinct value | 1 |
 
-These widths follow directly from the encoding rules. The benchmark's "narrow band" data is this kind of column: 64-bit values around 10¹² within a range of 251. A chunk of 4,096 of these values takes 4.05 KiB in `shrewd` and 32.02 KiB in a `Vec<i64>`. The fixed cost per chunk is about 50 bytes in memory and about 20 bytes when serialized, plus 8 bytes per distinct value for data with few distinct values. The exception is hash partitioning: hashed IDs are spread over the whole 64-bit range in every partition and are almost all distinct, so they get no saving.
-
-**Bulk reads of large data.** `shrewd` reads 1–2 bytes per value from memory instead of 8, which outweighs the decoding work once the data does not fit in the cache. This needs the bulk methods (`decode_into` or `iter_buffered::<1024>().fold`) and a build for the target CPU. Time per value, native build:
-
-| Values | `Vec<i64>` copy out | `shrewd` copy out (`decode_into`) | `Vec<i64>` sum | `shrewd` sum (`iter_buffered::<1024>`) |
-| :--- | ---: | ---: | ---: | ---: |
-| 4,096 | 0.03 ns | 0.04 ns (0.23 ns\*) | 0.02 ns | 0.07–0.08 ns (0.26 ns\*) |
-| 262,144 | 0.06 ns | 0.04 ns (0.22 ns\*) | 0.05 ns | 0.06–0.07 ns (0.25 ns\*) |
-| 4.2 M | 0.13 ns | 0.04 ns (0.21 ns\*) | 0.08 ns | 0.06–0.07 ns (0.25 ns\*) |
-| 67 M | 0.20 ns | 0.04–0.05 ns (0.22 ns\*) | 0.14 ns | 0.07–0.08 ns (0.25 ns\*) |
-
-\* Data with few distinct values. Each value needs a lookup in the table of distinct values, so it reads more slowly.
-
-**Scans of data that fits in the cache, where a `Vec<i64>` is faster.** Element-by-element loops cannot use SIMD on `shrewd` the way they can on a `Vec<i64>`. Time per value for 262,144 values, default release build:
-
-| Scan | `Vec<i64>` | `shrewd` |
-| :--- | ---: | ---: |
-| `for` loop | 0.09 ns | 0.31–0.42 ns |
-| `iter().fold` | 0.09 ns | 0.18–0.29 ns |
-| `get(i)` for every index | 0.09 ns | 0.37–1.07 ns |
-| `collect` into a new `Vec<i64>` | 0.11 ns | 0.50–0.77 ns |
-
-### Benchmark Details
-
-The benchmarks measure what it costs to keep data in `shrewd` instead of a `Vec<i64>`. Every read operation runs on both, in two comparisons:
-
-* **Equal number of elements:** both hold the same values. This is the choice you actually make ("I have N values: which container?"). The results by use case above come from this comparison.
-* **Equal memory:** both are filled to the same amount of memory (32 KiB, 512 KiB, 16 MiB and 128 MiB, sized to sit in L1, L2, L3 and main memory). Both then sit in the same cache level, so this shows the cost of decoding alone.
-
-Each operation uses each container's natural API: `get(i)` for random reads and `get(i)` loops, `for` loops, `iter().fold` (plus `iter_buffered::<1024>().fold` for `shrewd`), copying values out in chunks of 1,024 (`decode_into` and `copy_from_slice`), and `collect`. `pack`, `to_bytes` and `from_bytes` are measured on their own, because a `Vec<i64>` has nothing equivalent.
-
-```sh
-cargo bench --bench runtime                           # all timings (several minutes)
-cargo bench --bench runtime -- equal_elements         # one comparison
-cargo bench --bench runtime -- equal_memory::get_latency
-cargo bench --bench memory                            # exact memory use, compared with Vec<i64>
-```
-
-**Datasets.** Each encoding is measured on its own dataset, shaped so that `pack` picks it. The datasets use fixed random seeds, and every benchmark checks that the expected encoding was chosen. A `Vec<i64>` uses 8 bytes per value and runs at the same speed whatever the values are, so one dataset is enough for it.
-
-| Dataset | Values | Encoding | Bytes per value |
-| :--- | :--- | :--- | ---: |
-| Small numbers | uniform in ±30,000 (the `i16` range) | `Size` | 2 |
-| Narrow band | `i64` values within a range of 251 around 10¹² | `Offset` | 1 |
-| Few distinct values | 16 distinct, widely spread `i64` values | `Dictionary` | 1 |
-
-**Equal number of elements, remaining operations.** Time per value for 4.2 M values:
-
-| Operation | `Vec<i64>`, default build | `shrewd`, default build | `Vec<i64>`, native build | `shrewd`, native build |
-| :--- | ---: | ---: | ---: | ---: |
-| `for` loop | 0.10 ns | 0.31–0.42 ns | 0.07 ns | 0.38–0.43 ns |
-| `iter().fold` (blocks of 64) | 0.10 ns | 0.19–0.29 ns | 0.07 ns | 0.23–0.29 ns |
-| `get(i)` for every index | 0.10 ns | 0.37–1.08 ns | 0.08 ns | 0.38–1.10 ns |
-| Copy out in chunks | 0.14 ns | 0.13–0.23 ns | 0.13 ns | 0.04–0.21 ns |
-| `collect` into a new `Vec<i64>` | 1.11 ns | 1.28–1.40 ns | 1.09 ns | 1.30–1.42 ns |
-
-**Equal memory.** Both containers in the same cache level, so this is the decoding cost alone. Time per value, default build:
-
-| Operation | Level | `Vec<i64>` | `shrewd` |
-| :--- | :--- | ---: | ---: |
-| Single lookup | L1 | 2.5 ns | 2.7–3.2 ns |
-| | L2 | 4.5 ns | 4.7–5.3 ns |
-| | L3 | 23 ns | 36–74 ns¹ |
-| | Main memory | 89 ns | 89–90 ns |
-| Independent reads | L1 | 0.7 ns | 1.4–1.6 ns |
-| | L2 | 0.7 ns | 1.5–1.8 ns |
-| | Main memory | 9.1 ns | 13.3–17.6 ns |
-| Copy out in chunks (native build) | L1 | 0.03 ns | 0.04–0.22 ns |
-| | L3 | 0.07 ns | 0.04–0.21 ns |
-| | Main memory | 0.17 ns | 0.04–0.22 ns |
-
-¹ Noisy and not yet explained: `shrewd` was consistently slower here, but the size of the gap varied widely between runs.
-
-**Encoding and serialization,** default build:
-
-| Operation | Result |
-| :--- | :--- |
-| `pack`, small numbers and narrow band | 660–740 M values/s |
-| `pack`, few distinct values | about 100 M values/s (hash-table bound; see Limitations) |
-| `to_bytes` and `from_bytes` | 70–160 GB/s while the data is in cache; about 7 GB/s for very large data, where getting fresh memory pages from the OS dominates |
-| Peak memory during `pack` | the input, plus the output, plus 4 KiB |
-
-**Notes:**
-
-* **Noise:** results for data around the L3 size can vary by 20–40% between runs. Compare runs on the same machine, and save the output before and after a change (`cargo bench > before.txt`).
-* **Running as tests:** `cargo test --benches` checks that every benchmark runs, but it is slow, because it still builds the largest datasets (up to 128 M values) without optimizations.
+A chunk of 4,096 values in a range of 251 takes 4.05 KiB in `shrewd` and 32.02 KiB in a `Vec<i64>`. The fixed cost per chunk is about 50 bytes in memory and about 20 bytes when serialized, plus 8 bytes per distinct value for data with few distinct values. The exception is hash partitioning: hashed IDs are spread over the whole 64-bit range in every partition and are almost all distinct, so they get no saving.
 
 ---
 
 ## ⚠️ Limitations
 
-* **Packing data with few distinct values is the slowest path** (about 100 M values/s), because it uses the standard library's DoS-resistant hasher.
+* **Packing Dictionary data is the slowest path** (4–40× slower than `Size` or `Offset`, and slower with more distinct values), because every value is looked up in a hash table to find its index.
 * **`i64` only.**
 * **Requires `std`** (`no_std` support is planned).
 

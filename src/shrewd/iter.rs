@@ -63,6 +63,37 @@ impl<const BLOCK: usize> Iterator for Iter<'_, BLOCK> {
         (remaining, Some(remaining))
     }
 
+    /// Skips `n` values without decoding them, so `nth` and `skip` take the same time for any `n`.
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let buffered = self.filled - self.pos;
+        if n < buffered {
+            self.pos += n;
+        } else {
+            // Drop the buffer and continue from the value after the skipped ones.
+            self.next_start = self
+                .next_start
+                .saturating_add(n - buffered)
+                .min(self.source.len());
+            self.pos = 0;
+            self.filled = 0;
+        }
+        self.next()
+    }
+
+    /// The number of values left, without decoding them.
+    #[inline]
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    /// Decodes only the last value.
+    #[inline]
+    fn last(mut self) -> Option<Self::Item> {
+        let remaining = self.len();
+        self.nth(remaining.checked_sub(1)?)
+    }
+
     #[inline]
     fn fold<B, F>(mut self, init: B, mut f: F) -> B
     where

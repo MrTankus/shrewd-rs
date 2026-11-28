@@ -8,7 +8,8 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeError {
-    /// A byte that should give a value width held this number. Valid widths are 1, 2, 4 and 8.
+    /// A byte that should give a value or index width held this number. Valid widths are 1, 2, 4
+    /// and 8.
     InvalidDataSize(u8),
     /// The byte that names the encoding held this number, which is not a known encoding. This
     /// also happens when bytes from one encoding are read as another.

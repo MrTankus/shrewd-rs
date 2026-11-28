@@ -2,7 +2,7 @@ mod common;
 
 use std::fmt;
 
-use common::{chase, reduce, Dataset, Dictionary, Offset, Packed, Rng, Size, Subject, LENS, RANDOM_READS, READ_LENS};
+use common::{chase, reduce, Dataset, Dictionary, ManyDistinct, Offset, Packed, Rng, Size, Subject, LENS, RANDOM_READS, READ_LENS};
 use divan::counter::{BytesCount, ItemsCount};
 use divan::{black_box, AllocProfiler, Bencher};
 use shrewd_rs::Shrewd;
@@ -18,7 +18,7 @@ fn main() {
 // Encoding and serialization (Shrewd only: a Vec<i64> has nothing equivalent to measure)
 // ---------------------------------------------------------------------------------------------
 
-#[divan::bench(types = [Size, Offset, Dictionary], args = LENS)]
+#[divan::bench(types = [Size, Offset, Dictionary, ManyDistinct], args = LENS)]
 fn pack<D: Dataset>(bencher: Bencher, len: usize) {
     let data = D::generate(len);
     common::packed::<D>(len);

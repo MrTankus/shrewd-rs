@@ -1,6 +1,6 @@
 use super::codec::Reader;
 use super::errors::DecodeError;
-use super::lookup::ValueIndex;
+use super::lookup::{MAX_VALUES, ValueIndex};
 use super::sizes::{DataSize, HyperLogLog, IndexSize};
 use super::{
     Compressor, CompressorType, DictionaryCompressor, Inner, OffsetCompressor, Shrewd,
@@ -61,7 +61,7 @@ impl Compressor for Shrewd {
             && let Some(expected) =
                 DictionaryCompressor::expected_distinct(&v, offset_width, max_distinct)
             && let Some(lookup) =
-                DictionaryCompressor::index_in_place(&mut v, max_distinct, expected)
+                DictionaryCompressor::replace_with_indices(&mut v, max_distinct, expected)
         {
             let index_size = IndexSize::calculate(lookup.len() - 1);
             let dictionary_bytes = v.len() * index_size as usize + lookup.len() * size_of::<i64>();
@@ -70,7 +70,7 @@ impl Compressor for Shrewd {
                     v, lookup, index_size,
                 )));
             }
-            DictionaryCompressor::restore(&mut v, &lookup);
+            DictionaryCompressor::restore_values(&mut v, &lookup);
         }
 
         if offset_width < size_width {
@@ -440,8 +440,8 @@ impl DictionaryCompressor {
             DataSize::I8 => return None,
             DataSize::I16 => 1 << 8,
             DataSize::I32 => 1 << 16,
-            // A `ValueIndex` numbers at most `u32::MAX` values.
-            DataSize::I64 => u32::MAX as usize,
+            // A `ValueIndex` numbers at most `MAX_VALUES` values.
+            DataSize::I64 => MAX_VALUES,
         };
         // The table costs 8 bytes per value and must fit in the bytes that the 1-byte-or-wider
         // indices save: distinct * 8 < len * (offset_width - 1).
@@ -452,11 +452,11 @@ impl DictionaryCompressor {
     }
 
     /// About how many distinct values `v` has, or `None` if it clearly has more than
-    /// `max_distinct`. The result sizes the hash table that `index_in_place` starts with.
+    /// `max_distinct`. The result sizes the hash table that `replace_with_indices` starts with.
     ///
-    /// With narrow values, the limit is at most 256 and `index_in_place` reaches it quickly, so
-    /// no estimate is made. With wider values, an estimate avoids building a large hash table
-    /// for data that cannot use a dictionary.
+    /// With narrow values, the limit is at most 256 and `replace_with_indices` reaches it
+    /// quickly, so no estimate is made. With wider values, an estimate avoids building a large
+    /// hash table for data that cannot use a dictionary.
     fn expected_distinct(v: &[i64], offset_width: DataSize, max_distinct: usize) -> Option<usize> {
         if offset_width <= DataSize::I16 {
             return Some(max_distinct);
@@ -474,15 +474,24 @@ impl DictionaryCompressor {
 
     /// Replaces every value in `v` with its index in the returned table, in order of first
     /// appearance. If `v` has more than `max_distinct` distinct values, puts the values back and
-    /// returns `None`.
-    /// The table starts with room for `expected` values and grows if there are more.
-    fn index_in_place(v: &mut [i64], max_distinct: usize, expected: usize) -> Option<ValueIndex> {
-        let mut lookup = ValueIndex::with_capacity(expected);
+    /// returns `None`. `max_distinct` is capped at `MAX_VALUES`.
+    /// The table starts with room for `expected` values and grows if there are more, but never
+    /// for the value that goes over `max_distinct`: that value is rejected before any growth.
+    // Kept out of `pack`: inlined there, the hot loop is compiled with more registers spilled
+    // and a worse layout, and `pack` was 2-12% slower on the Dictionary and ManyDistinct
+    // benchmarks than with this function called once on its own (measured on arm64).
+    #[inline(never)]
+    fn replace_with_indices(
+        v: &mut [i64],
+        max_distinct: usize,
+        expected: usize,
+    ) -> Option<ValueIndex> {
+        let mut lookup = ValueIndex::with_capacity(expected, max_distinct);
         for i in 0..v.len() {
             match lookup.insert(v[i]) {
-                Some(index) if lookup.len() <= max_distinct => v[i] = i64::from(index),
-                _ => {
-                    Self::restore(&mut v[..i], &lookup);
+                Some(index) => v[i] = i64::from(index),
+                None => {
+                    Self::restore_values(&mut v[..i], &lookup);
                     return None;
                 }
             }
@@ -490,15 +499,15 @@ impl DictionaryCompressor {
         Some(lookup)
     }
 
-    /// Undoes `index_in_place`: replaces each index in `indices` with its value.
-    fn restore(indices: &mut [i64], lookup: &ValueIndex) {
+    /// Undoes `replace_with_indices`: replaces each index in `indices` with its value.
+    fn restore_values(indices: &mut [i64], lookup: &ValueIndex) {
         let values = lookup.values();
         for slot in indices {
             *slot = values[*slot as usize];
         }
     }
 
-    /// Builds the encoding from the output of `index_in_place`.
+    /// Builds the encoding from the output of `replace_with_indices`.
     fn from_indices(indices: Vec<i64>, lookup: ValueIndex, index_size: IndexSize) -> Self {
         let mut data = vec![0u8; indices.len() * index_size as usize];
         match index_size {
@@ -517,8 +526,8 @@ impl DictionaryCompressor {
                     *out = (index as u32).to_le_bytes();
                 }
             }
-            // Indices are at most u32::MAX - 1, so a 4-byte index always fits.
-            IndexSize::U64 => unreachable!("a ValueIndex never holds more than u32::MAX values"),
+            // Indices are below `MAX_VALUES`, so a 4-byte index always fits.
+            IndexSize::U64 => unreachable!("a ValueIndex never holds more than MAX_VALUES values"),
         }
         // Free the input before `into_values` may reallocate the table.
         drop(indices);
@@ -556,10 +565,10 @@ impl DictionaryCompressor {
         }
     }
 
-    /// Builds a dictionary whatever its size. Returns `v` unchanged if it has more distinct
-    /// values than a `u32` index can number.
+    /// Builds a dictionary whatever its size. Returns `v` unchanged if it has more than
+    /// `MAX_VALUES` distinct values.
     pub(crate) fn _compress(mut v: Vec<i64>) -> Result<Self, Vec<i64>> {
-        match Self::index_in_place(&mut v, u32::MAX as usize, 0) {
+        match Self::replace_with_indices(&mut v, MAX_VALUES, 0) {
             Some(lookup) => {
                 let index_size = IndexSize::calculate(lookup.len().saturating_sub(1));
                 Ok(Self::from_indices(v, lookup, index_size))
@@ -573,7 +582,7 @@ impl Compressor for DictionaryCompressor {
     fn pack(v: Vec<i64>) -> Self {
         match Self::_compress(v) {
             Ok(dictionary) => dictionary,
-            Err(_) => panic!("a Dictionary encoding holds at most u32::MAX distinct values"),
+            Err(_) => panic!("a Dictionary encoding holds at most {MAX_VALUES} distinct values"),
         }
     }
 
@@ -1456,6 +1465,38 @@ mod tests {
         } else {
             CompressorType::Size
         }
+    }
+
+    #[test]
+    fn test_replace_with_indices_aborts_at_growth_boundary() {
+        // With room for 512 values the table has 1,024 slots, so the 513th distinct value is
+        // both the first over the limit and the one that would have grown the table.
+        let distinct: Vec<i64> = (0..513).map(|x: i64| x * 1_000_003 - 7).collect();
+        // Every value appears twice before the next one is new.
+        let original: Vec<i64> = distinct.iter().flat_map(|&x| [x, x, -7]).collect();
+        let mut v = original.clone();
+        assert!(DictionaryCompressor::replace_with_indices(&mut v, 512, 512).is_none());
+        assert_eq!(v, original, "values not restored");
+
+        // The over-limit value comes after a run of duplicates of earlier values.
+        let mut original: Vec<i64> = distinct[..512].to_vec();
+        original.extend(distinct[..512].iter().rev());
+        original.push(distinct[512]);
+        original.extend(&distinct[..10]);
+        let mut v = original.clone();
+        assert!(DictionaryCompressor::replace_with_indices(&mut v, 512, 512).is_none());
+        assert_eq!(v, original, "values not restored after duplicates");
+
+        // Exactly at the limit, indexing succeeds.
+        let mut v = original[..1024].to_vec();
+        let lookup = DictionaryCompressor::replace_with_indices(&mut v, 512, 512).unwrap();
+        assert_eq!(lookup.len(), 512);
+        assert_eq!(lookup.values(), &distinct[..512]);
+        assert!(
+            v.iter()
+                .enumerate()
+                .all(|(i, &x)| x == (i.min(1023 - i)) as i64)
+        );
     }
 
     #[test]

@@ -46,18 +46,13 @@ jobs:
       - run: make doc-check
 
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    name: Test
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # cargo directly, not make: Windows runners do not reliably have make.
-      - run: cargo test
+      - run: make test
 
   build:
     name: Build

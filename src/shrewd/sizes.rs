@@ -1,4 +1,3 @@
-
 use std::mem::size_of;
 
 use super::errors::DecodeError;
@@ -7,7 +6,6 @@ pub(crate) const SIZE_I8: u8 = size_of::<i8>() as u8;
 pub(crate) const SIZE_I16: u8 = size_of::<i16>() as u8;
 pub(crate) const SIZE_I32: u8 = size_of::<i32>() as u8;
 pub(crate) const SIZE_I64: u8 = size_of::<i64>() as u8;
-
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone)]
 #[repr(u8)]
@@ -55,7 +53,6 @@ impl TryFrom<u8> for DataSize {
         }
     }
 }
-
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone)]
 #[repr(u8)]
@@ -111,7 +108,10 @@ pub(crate) struct HyperLogLog {
 
 impl HyperLogLog {
     pub(crate) fn new(precision: u32) -> Self {
-        HyperLogLog { registers: vec![0u8; 1 << precision], precision }
+        HyperLogLog {
+            registers: vec![0u8; 1 << precision],
+            precision,
+        }
     }
 
     #[inline]
@@ -130,9 +130,15 @@ impl HyperLogLog {
         let alpha = 0.7213 / (1.0 + 1.079 / m);
         // One pass for both sums. 2^-r is built from its exponent bits instead of with `powi`;
         // r is at most 65, so the exponent never leaves the normal range.
-        let (sum, zeros) = self.registers.iter().fold((0f64, 0usize), |(sum, zeros), &r| {
-            (sum + f64::from_bits((1023 - u64::from(r)) << 52), zeros + usize::from(r == 0))
-        });
+        let (sum, zeros) = self
+            .registers
+            .iter()
+            .fold((0f64, 0usize), |(sum, zeros), &r| {
+                (
+                    sum + f64::from_bits((1023 - u64::from(r)) << 52),
+                    zeros + usize::from(r == 0),
+                )
+            });
         let raw = alpha * m * m / sum;
 
         // Small-range correction (linear counting) — matters when cardinality << m
@@ -190,15 +196,28 @@ mod tests {
     #[test]
     fn test_hyperloglog_estimate() {
         // Exact while the counts are small (linear counting), within a few percent after that.
-        for (distinct, tolerance) in [(1, 0), (10, 0), (1_000, 20), (100_000, 4_000), (1_000_000, 40_000)] {
+        for (distinct, tolerance) in [
+            (1, 0),
+            (10, 0),
+            (1_000, 20),
+            (100_000, 4_000),
+            (1_000_000, 40_000),
+        ] {
             let mut hll = HyperLogLog::new(12);
             for value in 0..distinct {
                 hll.insert(value as i64 * 7_919);
                 hll.insert(value as i64 * 7_919); // repeats must not count
             }
             let estimate = hll.estimate();
-            assert!(estimate.abs_diff(distinct) <= tolerance, "{distinct} distinct, estimated {estimate}");
+            assert!(
+                estimate.abs_diff(distinct) <= tolerance,
+                "{distinct} distinct, estimated {estimate}"
+            );
         }
-        assert_eq!(HyperLogLog::new(12).estimate(), 1, "an empty sketch reports at least 1");
+        assert_eq!(
+            HyperLogLog::new(12).estimate(),
+            1,
+            "an empty sketch reports at least 1"
+        );
     }
 }

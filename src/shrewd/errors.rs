@@ -27,11 +27,15 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidDataSize(size) => write!(f, "invalid value width {size}; expected 1, 2, 4 or 8"),
+            Self::InvalidDataSize(size) => {
+                write!(f, "invalid value width {size}; expected 1, 2, 4 or 8")
+            }
             Self::InvalidCompressorType(tag) => write!(f, "unknown or unexpected encoding {tag}"),
             Self::UnexpectedEOF => f.write_str("the input ended before the encoded data did"),
             Self::UnsupportedVersion(version) => write!(f, "unsupported format version {version}"),
-            Self::InvalidDictionaryIndex(index) => write!(f, "dictionary index {index} is out of range"),
+            Self::InvalidDictionaryIndex(index) => {
+                write!(f, "dictionary index {index} is out of range")
+            }
         }
     }
 }

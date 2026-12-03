@@ -115,13 +115,19 @@ impl Dataset for ManyDistinct {
     fn generate(len: usize) -> Vec<i64> {
         let mut rng = Rng::new(0x5EED ^ len as u64);
         let choices = (len / 8).max(1) as u64;
-        (0..len).map(|_| (rng.below(choices) as i64) << 33).collect()
+        (0..len)
+            .map(|_| (rng.below(choices) as i64) << 33)
+            .collect()
     }
 }
 
 pub fn packed<D: Dataset>(len: usize) -> Shrewd {
     let packed = Shrewd::pack(D::generate(len));
-    assert_eq!(packed.compressor_type().as_str(), D::STRATEGY, "dataset routed to the wrong strategy (len {len})");
+    assert_eq!(
+        packed.compressor_type().as_str(),
+        D::STRATEGY,
+        "dataset routed to the wrong strategy (len {len})"
+    );
     packed
 }
 
@@ -188,7 +194,8 @@ impl Subject for Vec<i64> {
     }
 
     fn sum_fold(&self) -> i64 {
-        self.iter().fold(0i64, |sum, &value| sum.wrapping_add(value))
+        self.iter()
+            .fold(0i64, |sum, &value| sum.wrapping_add(value))
     }
 
     fn sum_fold_buffered(&self) -> i64 {
@@ -240,11 +247,15 @@ impl<D: Dataset> Subject for Packed<D> {
     }
 
     fn sum_fold(&self) -> i64 {
-        self.0.iter().fold(0i64, |sum, value| sum.wrapping_add(value))
+        self.0
+            .iter()
+            .fold(0i64, |sum, value| sum.wrapping_add(value))
     }
 
     fn sum_fold_buffered(&self) -> i64 {
-        self.0.iter_buffered::<1024>().fold(0i64, |sum, value| sum.wrapping_add(value))
+        self.0
+            .iter_buffered::<1024>()
+            .fold(0i64, |sum, value| sum.wrapping_add(value))
     }
 
     fn copy_into(&self, start: usize, out: &mut [i64]) -> usize {

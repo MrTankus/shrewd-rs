@@ -2,9 +2,12 @@ mod common;
 
 use std::fmt;
 
-use common::{chase, reduce, Dataset, Dictionary, ManyDistinct, Offset, Packed, Rng, Size, Subject, LENS, RANDOM_READS, READ_LENS};
+use common::{
+    Dataset, Dictionary, LENS, ManyDistinct, Offset, Packed, RANDOM_READS, READ_LENS, Rng, Size,
+    Subject, chase, reduce,
+};
 use divan::counter::{BytesCount, ItemsCount};
-use divan::{black_box, AllocProfiler, Bencher};
+use divan::{AllocProfiler, Bencher, black_box};
 use shrewd_rs::Shrewd;
 
 #[global_allocator]
@@ -67,10 +70,22 @@ impl fmt::Display for Budget {
 }
 
 const BUDGETS: [Budget; 4] = [
-    Budget { level: "L1", bytes: 32 << 10 },
-    Budget { level: "L2", bytes: 512 << 10 },
-    Budget { level: "L3", bytes: 16 << 20 },
-    Budget { level: "RAM", bytes: 128 << 20 },
+    Budget {
+        level: "L1",
+        bytes: 32 << 10,
+    },
+    Budget {
+        level: "L2",
+        bytes: 512 << 10,
+    },
+    Budget {
+        level: "L3",
+        bytes: 16 << 20,
+    },
+    Budget {
+        level: "RAM",
+        bytes: 128 << 20,
+    },
 ];
 
 /// Equal elements: every container holds `len` values, so each lands wherever its size puts it.
@@ -82,7 +97,10 @@ fn by_elements<S: Subject>(len: usize) -> S {
 fn by_memory<S: Subject>(budget: Budget) -> S {
     let subject = S::build(budget.bytes / S::BYTES_PER_ELEMENT);
     // Fixed overhead (struct, dictionary table) may go slightly over; anything more is a sizing bug.
-    assert!(subject.footprint() <= budget.bytes + 4096, "container exceeds the {budget} budget");
+    assert!(
+        subject.footprint() <= budget.bytes + 4096,
+        "container exceeds the {budget} budget"
+    );
     subject
 }
 

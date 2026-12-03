@@ -1,16 +1,16 @@
 //! The [`Shrewd`] container, its encodings, and their byte format.
 
-mod sizes;
+mod codec;
 mod compressors;
 pub(crate) mod errors;
-mod codec;
-mod lookup;
 pub(crate) mod iter;
+mod lookup;
+mod sizes;
 
 use std::fmt;
 
-use sizes::{DataSize, IndexSize};
 use errors::DecodeError;
+use sizes::{DataSize, IndexSize};
 
 /// The encoding that [`Shrewd::pack`] chose for the data.
 ///
@@ -23,7 +23,7 @@ pub enum CompressorType {
     /// Each value is stored as its distance from the middle of the range.
     Offset = 2,
     /// Each distinct value is stored once, with an index for every element.
-    Dictionary = 3
+    Dictionary = 3,
 }
 
 impl CompressorType {

@@ -12,7 +12,10 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn read_array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
-        let (head, rest) = self.data.split_first_chunk::<N>().ok_or(DecodeError::UnexpectedEOF)?;
+        let (head, rest) = self
+            .data
+            .split_first_chunk::<N>()
+            .ok_or(DecodeError::UnexpectedEOF)?;
         self.data = rest;
         Ok(*head)
     }
@@ -37,14 +40,21 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
-        let (head, rest) = self.data.split_at_checked(len).ok_or(DecodeError::UnexpectedEOF)?;
+        let (head, rest) = self
+            .data
+            .split_at_checked(len)
+            .ok_or(DecodeError::UnexpectedEOF)?;
         self.data = rest;
         Ok(head)
     }
 
     /// Reads `count` elements of `width` bytes each, guarding against a corrupted `count`
     /// overflowing the byte length.
-    pub(crate) fn read_packed(&mut self, count: usize, width: usize) -> Result<&'a [u8], DecodeError> {
+    pub(crate) fn read_packed(
+        &mut self,
+        count: usize,
+        width: usize,
+    ) -> Result<&'a [u8], DecodeError> {
         let len = count.checked_mul(width).ok_or(DecodeError::UnexpectedEOF)?;
         self.read_bytes(len)
     }
@@ -72,12 +82,21 @@ mod tests {
     #[test]
     fn test_short_buffer_is_eof() {
         assert_eq!(Reader::new(&[]).read_u8(), Err(DecodeError::UnexpectedEOF));
-        assert_eq!(Reader::new(&[0; 7]).read_i64(), Err(DecodeError::UnexpectedEOF));
-        assert_eq!(Reader::new(&[0; 3]).read_bytes(4), Err(DecodeError::UnexpectedEOF));
+        assert_eq!(
+            Reader::new(&[0; 7]).read_i64(),
+            Err(DecodeError::UnexpectedEOF)
+        );
+        assert_eq!(
+            Reader::new(&[0; 3]).read_bytes(4),
+            Err(DecodeError::UnexpectedEOF)
+        );
     }
 
     #[test]
     fn test_packed_length_overflow_is_eof() {
-        assert_eq!(Reader::new(&[0; 8]).read_packed(usize::MAX, 2), Err(DecodeError::UnexpectedEOF));
+        assert_eq!(
+            Reader::new(&[0; 8]).read_packed(usize::MAX, 2),
+            Err(DecodeError::UnexpectedEOF)
+        );
     }
 }

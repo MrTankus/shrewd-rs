@@ -22,7 +22,7 @@ pub struct Iter<'a, const BLOCK: usize = DEFAULT_BLOCK_SIZE> {
     next_start: usize,
     buffer: [i64; BLOCK],
     pos: usize,
-    filled: usize
+    filled: usize,
 }
 
 impl<'a, const BLOCK: usize> Iter<'a, BLOCK> {
@@ -35,7 +35,7 @@ impl<'a, const BLOCK: usize> Iter<'a, BLOCK> {
             next_start: 0,
             buffer: [0; BLOCK],
             pos: 0,
-            filled: 0
+            filled: 0,
         }
     }
 }
@@ -100,7 +100,9 @@ impl<const BLOCK: usize> Iterator for Iter<'_, BLOCK> {
         F: FnMut(B, Self::Item) -> B,
     {
         // First, values already decoded but not yet returned (set if next() was called before).
-        let mut acc = self.buffer[self.pos..self.filled].iter().fold(init, |acc, &v| f(acc, v));
+        let mut acc = self.buffer[self.pos..self.filled]
+            .iter()
+            .fold(init, |acc, &v| f(acc, v));
         // Then the rest, one block at a time.
         loop {
             let n = self.source.decode_into(self.next_start, &mut self.buffer);
@@ -119,6 +121,7 @@ impl<const BLOCK: usize> std::iter::FusedIterator for Iter<'_, BLOCK> {}
 impl<'a> IntoIterator for &'a Shrewd {
     type Item = i64;
     type IntoIter = Iter<'a>;
-    fn into_iter(self) -> Self::IntoIter { self.iter() }
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
-

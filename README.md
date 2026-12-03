@@ -1,6 +1,6 @@
 # shrewd 🦊
 
-`shrewd` stores a `Vec<i64>` in 2–8× less memory and still lets you read any element by index. It looks at your data, picks the most compact of three encodings, and keeps every value at a fixed position, so a lookup reads one known place in memory (plus one table read for data with few distinct values).
+`shrewd` stores a `Vec<i64>` in up to 8× less memory and still lets you read any element by index. It looks at your data, picks the most compact of three encodings, and keeps every value at a fixed position, so a lookup reads one known place in memory (plus one table read for data with few distinct values).
 
 The trade-off: each read costs a little more CPU work than reading a `Vec<i64>`, in exchange for much less memory. When the memory saving changes where your data lives (in a faster cache level, or in RAM instead of on disk), `shrewd` is faster than a `Vec<i64>` as well as smaller. When it doesn't, a `Vec<i64>` is faster.
 
@@ -19,6 +19,8 @@ No dependencies, no `unsafe` code.
 ---
 
 ## 🎯 Is shrewd Right for You?
+
+**How much memory it saves.** The saving depends on the range of the values and on how many of them are distinct: data with a narrow range or few distinct values saves up to 8×, and data with a wide range and mostly distinct values, such as hashes, saves nothing. In that worst case a `Shrewd` takes 32 bytes more than a `Vec<i64>`, a fixed cost that does not grow with the number of values.
 
 **A good fit:**
 
@@ -284,7 +286,7 @@ The three datasets are described in [BENCHMARKS.md](BENCHMARKS.md#datasets). How
 | IDs in a range partition of 200 IDs | 200 | 1 |
 | The partition key column itself | 1 distinct value | 1 |
 
-A chunk of 4,096 values in a range of 251 takes 4.05 KiB in `shrewd` and 32.02 KiB in a `Vec<i64>`. The fixed cost per chunk is about 50 bytes in memory and about 20 bytes when serialized, plus 8 bytes per distinct value for data with few distinct values. The exception is hash partitioning: hashed IDs are spread over the whole 64-bit range in every partition and are almost all distinct, so they get no saving.
+A chunk of 4,096 values in a range of 251 takes 4.05 KiB in `shrewd` and 32.02 KiB in a `Vec<i64>`. The fixed cost per chunk is 56 bytes in memory (a `Vec<i64>` takes 24) and 11–19 bytes when serialized, plus 8 bytes per distinct value for data with few distinct values. The exception is hash partitioning: hashed IDs are spread over the whole 64-bit range in every partition and are almost all distinct, so they get no saving.
 
 ---
 

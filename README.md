@@ -1,6 +1,6 @@
 # shrewd 🦊
 
-`shrewd` stores a `Vec<i64>` in up to 8× less memory and still lets you read any element by index. It looks at your data, picks the most compact of three encodings, and keeps every value at a fixed position, so a lookup reads one known place in memory (plus one table read for data with few distinct values).
+`shrewd` stores a `Vec<i64>` in up to 8× less memory (in a fixed 56 bytes when every value is the same) and still lets you read any element by index. It looks at your data, picks the most compact of four encodings, and keeps every value at a fixed position, so a lookup reads one known place in memory (plus one table read for data with few distinct values).
 
 The trade-off: each read costs a little more CPU work than reading a `Vec<i64>`, in exchange for much less memory. When the memory saving changes where your data lives (in a faster cache level, or in RAM instead of on disk), `shrewd` is faster than a `Vec<i64>` as well as smaller. When it doesn't, a `Vec<i64>` is faster.
 
@@ -20,13 +20,13 @@ No dependencies, no `unsafe` code.
 
 ## 🎯 Is shrewd Right for You?
 
-**How much memory it saves.** The saving depends on the range of the values and on how many of them are distinct: data with a narrow range or few distinct values saves up to 8×, and data with a wide range and mostly distinct values, such as hashes, saves nothing. In that worst case a `Shrewd` takes 32 bytes more than a `Vec<i64>`, a fixed cost that does not grow with the number of values.
+**How much memory it saves.** The saving depends on the range of the values and on how many of them are distinct: data with a narrow range or few distinct values saves up to 8×, data where every value is the same takes a fixed 56 bytes however long it is, and data with a wide range and mostly distinct values, such as hashes, saves nothing. In that worst case a `Shrewd` takes 32 bytes more than a `Vec<i64>`, a fixed cost that does not grow with the number of values.
 
 **A good fit:**
 
 * **Large read-only lookup tables** read by index, such as ID mappings, per-entity attributes, or the integer columns of a data snapshot. Once a `Vec<i64>` outgrows a cache level that the smaller `shrewd` copy still fits in, lookups are about 2× faster.
 * **Caches and datasets limited by RAM.** 1 GiB holds 537 million to 1.07 billion values instead of 134 million.
-* **Chunks and partitions in columnar storage.** A column that needs 64 bits across a whole table is often narrow inside one partition: timestamps in milliseconds in a 1-minute partition take 2 bytes instead of 8.
+* **Chunks and partitions in columnar storage.** A column that needs 64 bits across a whole table is often narrow inside one partition: timestamps in milliseconds in a 1-minute partition take 2 bytes instead of 8, and a column with one value per partition, such as the partition key, takes a fixed 56 bytes.
 * **Bulk reads of data that does not fit in the cache.** Reading 1–2 bytes per value instead of 8 makes copying values out 3.5–6× faster (when built for the target CPU).
 * **Storing and sending data.** The serialized form is as small as the data in memory, and the same on every platform.
 
@@ -198,7 +198,7 @@ fn round_trip() -> Result<(), DecodeError> {
 
 ## 🛠 How It Works
 
-`Shrewd::pack` makes one pass over the input to find the minimum and the maximum. That alone decides between `Size` and `Offset`. Only when a dictionary could still be smaller does it go on to count the distinct values: exactly, stopping as soon as there are too many. When the range needs more than 2 bytes, it first estimates the count (using HyperLogLog), so data with many distinct values never builds a large table. It then picks the encoding that uses the least memory, with one exception: `Dictionary` is only used when fewer than half of the values are distinct, because reading through its table is slower.
+`Shrewd::pack` makes one pass over the input to find the minimum and the maximum. If they are equal, every value is the same, and it picks `Constant` straight away. Otherwise the minimum and maximum alone decide between `Size` and `Offset`. Only when a dictionary could still be smaller does it go on to count the distinct values: exactly, stopping as soon as there are too many. When the range needs more than 2 bytes, it first estimates the count (using HyperLogLog), so data with many distinct values never builds a large table. It then picks the encoding that uses the least memory, with one exception: `Dictionary` is only used when fewer than half of the values are distinct, because reading through its table is slower.
 
 The encodings:
 
@@ -207,6 +207,7 @@ The encodings:
 | **`Size`** | Truncation | Numbers that are simply small (ages, months, small IDs). | The narrowest of `i8`, `i16`, `i32`, `i64` that fits every value. |
 | **`Offset`** | Midpoint offset (frame of reference) | Values in a narrow band anywhere on the number line (sensor readings, timestamps, IDs near a large base). | Each value minus the midpoint of the minimum and maximum, in the narrowest signed width that fits the range. |
 | **`Dictionary`** | Palette encoding | Few distinct values, however large (status codes, categories). | A table of the distinct values, plus a `u8`/`u16`/`u32` index per element. |
+| **`Constant`** | One value, repeated | Every value the same (a partition key inside its partition, a column that was never set). | The value once, plus the number of elements: no heap memory, however many elements there are. |
 
 `compressor_type()` tells you which one was chosen. It prints as its name, so it works directly in logs. The choice cannot be set by the caller.
 
@@ -284,7 +285,7 @@ The three datasets are described in [BENCHMARKS.md](BENCHMARKS.md#datasets). How
 | Timestamps in seconds, 1-hour partition | 3,600 | 2 |
 | Timestamps in milliseconds, 1-day partition | 86.4 M | 4 |
 | IDs in a range partition of 200 IDs | 200 | 1 |
-| The partition key column itself | 1 distinct value | 1 |
+| The partition key column itself | 0 (one value) | 0 (a fixed 56 bytes in all) |
 
 A chunk of 4,096 values in a range of 251 takes 4.05 KiB in `shrewd` and 32.02 KiB in a `Vec<i64>`. The fixed cost per chunk is 56 bytes in memory (a `Vec<i64>` takes 24) and 11–19 bytes when serialized, plus 8 bytes per distinct value for data with few distinct values. The exception is hash partitioning: hashed IDs are spread over the whole 64-bit range in every partition and are almost all distinct, so they get no saving.
 

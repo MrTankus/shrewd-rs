@@ -98,6 +98,21 @@ impl Dataset for Dictionary {
     }
 }
 
+/// One i64 value, repeated. It sits far from zero, so if `pack` ever stopped choosing Constant
+/// it would pick Offset, and the strategy check in `packed` would fail.
+/// Packed, it takes no memory per element, so it is left out of the equal-memory comparisons:
+/// no budget can be filled with it.
+pub struct Constant;
+
+impl Dataset for Constant {
+    const STRATEGY: &'static str = "Constant";
+    const PACKED_BYTES_PER_ELEMENT: usize = 0;
+
+    fn value(_rng: &mut Rng) -> i64 {
+        1_000_000_000_000
+    }
+}
+
 /// Widely spread i64 values drawn from `len / 8` choices, so nearly that many are distinct:
 /// the dictionary table is large, which the 16-value `Dictionary` dataset never exercises.
 /// Values come from `generate` only: `value` alone does not know the length.

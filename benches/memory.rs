@@ -4,7 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{Dataset, Dictionary, LENS, ManyDistinct, Offset, Size};
+use common::{Constant, Dataset, Dictionary, LENS, ManyDistinct, Offset, Size};
 use shrewd_rs::Shrewd;
 
 struct Counting;
@@ -184,6 +184,10 @@ fn compare_with_vec() {
                 footprint::<Dictionary>(large),
             ],
         ),
+        (
+            Constant::STRATEGY,
+            [footprint::<Constant>(small), footprint::<Constant>(large)],
+        ),
     ] {
         for (len, (vec_total, shrewd_total)) in [small, large].into_iter().zip(sizes) {
             println!(
@@ -200,7 +204,11 @@ fn compare_with_vec() {
         // Linear fit from the two lengths: cost per element, plus fixed overhead (struct, dictionary).
         let per_element = (sizes[1].1 - sizes[0].1) as f64 / (large - small) as f64;
         let fixed = sizes[0].1 as f64 - per_element * small as f64;
-        costs.push((strategy, per_element, fixed));
+        // Constant costs nothing per element, so any number of elements fits in any budget:
+        // it has a footprint row above, but no column in the budget table below.
+        if per_element > 0.0 {
+            costs.push((strategy, per_element, fixed));
+        }
     }
 
     let mut budgets = cache_sizes();
@@ -257,6 +265,7 @@ fn main() {
         report::<Offset>(len);
         report::<Dictionary>(len);
         report::<ManyDistinct>(len);
+        report::<Constant>(len);
     }
     compare_with_vec();
 }

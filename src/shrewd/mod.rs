@@ -24,6 +24,21 @@ pub enum CompressorType {
     Offset = 2,
     /// Each distinct value is stored once, with an index for every element.
     Dictionary = 3,
+    /// Every element has the same value, so the value is stored once, with the number of
+    /// elements. The memory used does not grow with the number of elements.
+    ///
+    /// ```
+    /// use shrewd_rs::{CompressorType, Shrewd};
+    ///
+    /// let packed = Shrewd::pack(vec![42; 1_000_000]);
+    /// assert_eq!(packed.compressor_type(), CompressorType::Constant);
+    /// assert_eq!(packed.get(999_999), Some(42));
+    /// assert_eq!(packed.get(1_000_000), None);
+    ///
+    /// // No heap memory: only the `Shrewd` value itself.
+    /// assert_eq!(packed.memory_size(), size_of::<Shrewd>());
+    /// ```
+    Constant = 4,
 }
 
 impl CompressorType {
@@ -33,11 +48,12 @@ impl CompressorType {
             1 => Ok(CompressorType::Size),
             2 => Ok(CompressorType::Offset),
             3 => Ok(CompressorType::Dictionary),
+            4 => Ok(CompressorType::Constant),
             other => Err(DecodeError::InvalidCompressorType(other)),
         }
     }
 
-    /// Returns the name of the encoding: `"Size"`, `"Offset"` or `"Dictionary"`.
+    /// Returns the name of the encoding: `"Size"`, `"Offset"`, `"Dictionary"` or `"Constant"`.
     ///
     /// ```
     /// use shrewd_rs::CompressorType;
@@ -45,12 +61,14 @@ impl CompressorType {
     /// assert_eq!(CompressorType::Size.as_str(), "Size");
     /// assert_eq!(CompressorType::Offset.as_str(), "Offset");
     /// assert_eq!(CompressorType::Dictionary.as_str(), "Dictionary");
+    /// assert_eq!(CompressorType::Constant.as_str(), "Constant");
     /// ```
     pub fn as_str(&self) -> &'static str {
         match self {
             CompressorType::Size => "Size",
             CompressorType::Offset => "Offset",
             CompressorType::Dictionary => "Dictionary",
+            CompressorType::Constant => "Constant",
         }
     }
 }
@@ -178,6 +196,13 @@ impl Shrewd {
     /// // Values in a narrow band far from zero.
     /// let band: Vec<i64> = (0..100).map(|x| 9_000_000_000 + x).collect();
     /// assert_eq!(Shrewd::pack(band).compressor_type(), CompressorType::Offset);
+    ///
+    /// // Few distinct values, however large.
+    /// let codes: Vec<i64> = (0..100).map(|x| (x % 3) * 1_000_000_000_000).collect();
+    /// assert_eq!(Shrewd::pack(codes).compressor_type(), CompressorType::Dictionary);
+    ///
+    /// // The same value everywhere.
+    /// assert_eq!(Shrewd::pack(vec![7; 100]).compressor_type(), CompressorType::Constant);
     /// ```
     pub fn compressor_type(&self) -> CompressorType {
         Compressor::compressor_type(self)
@@ -189,7 +214,7 @@ impl Shrewd {
     /// are 8-byte `u64` values, so bytes written on a 64-bit system can be read on a 32-bit one.
     ///
     /// Every encoding starts with two bytes: the format version (currently 1) and the encoding
-    /// (1 = Size, 2 = Offset, 3 = Dictionary). A release that changes the layout will also change
+    /// (1 = Size, 2 = Offset, 3 = Dictionary, 4 = Constant). A release that changes the layout will also change
     /// the version, so older or newer bytes are rejected instead of being read wrongly. The rest
     /// depends on the encoding:
     ///
@@ -198,6 +223,7 @@ impl Shrewd {
     /// | Size | value width (1 byte), number of values (`u64`), the values |
     /// | Offset | value width (1 byte), number of values (`u64`), center (`i64`), each value minus the center |
     /// | Dictionary | index width (1 byte), table length (`u64`), the table (`i64` each), number of values (`u64`), one index per value |
+    /// | Constant | number of values (`u64`), the value (`i64`) |
     ///
     /// Value and index widths are 1, 2, 4 or 8 bytes.
     ///
@@ -208,6 +234,13 @@ impl Shrewd {
     ///
     /// // Format version 1, then encoding 1 (Size).
     /// assert_eq!(&bytes[..2], &[1, 1]);
+    ///
+    /// // A Constant encoding always takes 18 bytes, however many values it holds.
+    /// let bytes = Shrewd::pack(vec![-1; 1_000_000]).to_bytes();
+    /// assert_eq!(bytes.len(), 18);
+    /// assert_eq!(&bytes[..2], &[1, 4]);
+    /// assert_eq!(&bytes[2..10], &1_000_000u64.to_le_bytes());
+    /// assert_eq!(&bytes[10..], &(-1i64).to_le_bytes());
     /// ```
     pub fn to_bytes(&self) -> Vec<u8> {
         Compressor::to_bytes(self)
@@ -216,7 +249,9 @@ impl Shrewd {
     /// Reads values from bytes written by [`to_bytes`](Self::to_bytes).
     ///
     /// Lengths in the input are checked against the real input size before any memory is
-    /// allocated, so a damaged length cannot cause a huge allocation.
+    /// allocated, so a damaged length cannot cause a huge allocation. The one length that is not
+    /// checked is the number of values in a Constant encoding, because it stores the value only
+    /// once: any number is valid there, and nothing is allocated for it.
     ///
     /// # Errors
     ///
@@ -356,6 +391,7 @@ pub(crate) enum Inner {
     Size(SizeCompressor),
     Offset(OffsetCompressor),
     Dictionary(DictionaryCompressor),
+    Constant(ConstantCompressor),
 }
 
 #[derive(Debug)]
@@ -376,4 +412,10 @@ pub(crate) struct DictionaryCompressor {
     pub(crate) data: Vec<u8>,
     pub(crate) unique_values: Vec<i64>,
     pub(crate) index_size: IndexSize,
+}
+
+#[derive(Debug)]
+pub(crate) struct ConstantCompressor {
+    pub(crate) data: i64,
+    pub(crate) length: usize,
 }

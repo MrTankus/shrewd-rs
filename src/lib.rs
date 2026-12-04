@@ -1,6 +1,6 @@
 //! `shrewd-rs` stores a `Vec<i64>` in a smaller form that you can still read by index.
 //!
-//! Call [`Shrewd::pack`] with your values. It measures the data and picks the smallest of three
+//! Call [`Shrewd::pack`] with your values. It measures the data and picks the smallest of four
 //! encodings:
 //!
 //! * **Size** stores every value in the smallest whole-byte width that fits all of them
@@ -10,6 +10,8 @@
 //! * **Dictionary** stores each distinct value once, plus a small index for every element. It is
 //!   only used when fewer than half of the values are distinct, because reading through the
 //!   table is slower than reading a value directly.
+//! * **Constant** stores the value once, with the number of elements, when every element has the
+//!   same value. Its memory use does not grow with the number of elements.
 //!
 //! Every element keeps a fixed position, so reading one element by index takes the same time
 //! no matter where it is.

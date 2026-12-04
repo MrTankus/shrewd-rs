@@ -49,6 +49,7 @@ Each encoding is measured on its own dataset, shaped so that `pack` picks it. Th
 | Narrow band | `i64` values within a range of 251 around 10¹² | `Offset` | 1 |
 | Few distinct values | 16 distinct, widely spread `i64` values | `Dictionary` | 1 |
 | Many distinct values | widely spread `i64` values, about one distinct value per 8 (`pack` and memory benchmarks only) | `Dictionary` | 3–5 |
+| One value | 10¹², repeated (see [Constant data](#constant-data)) | `Constant` | 0 |
 
 ## Equal number of elements
 
@@ -122,6 +123,31 @@ Apple M5 Max:
 | `get(i)` for every index | 0.07 ns | 0.43–0.46 ns |
 | `collect` into a new `Vec<i64>` | 0.12 ns | 0.78–1.0 ns |
 
+### Constant data
+
+Measured on the Apple M5 Max only, on 2026-12-04, default build. The `Vec<i64>` numbers in this section come from the same session, so the two columns compare directly. The AMD Ryzen 9 9900X has not been measured with Constant data yet.
+
+A `Constant` holds no data, only the value and the number of elements, so it takes 56 bytes in all and never reads memory. A lookup takes the same time at every size:
+
+| Values | `Vec<i64>` single lookup | `Constant` single lookup | `Vec<i64>` independent reads | `Constant` independent reads |
+| :--- | ---: | ---: | ---: | ---: |
+| 4,096 | 3.0 ns | 1.1 ns | 0.52 ns | 0.87 ns |
+| 262,144 | 7.3 ns | 1.1 ns | 0.59 ns | 0.57 ns |
+| 4.2 M | 73 ns | 1.1 ns | 3.0 ns | 0.57 ns |
+| 67 M | 115 ns | 1.1 ns | 4.6 ns | 0.87 ns |
+
+Scans are another matter. Iteration still copies the value into its block buffer and reads it back, so scans are slower than a `Vec<i64>` that sits in the cache, as with the other encodings. Copying values out with `decode_into` is a plain fill, and is faster from 262,144 values up. Time per value, from 4,096 to 67 M values:
+
+| Scan | `Vec<i64>` | `Constant` |
+| :--- | ---: | ---: |
+| `for` loop | 0.05–0.09 ns | 0.28 ns |
+| `iter().fold` | 0.05–0.09 ns | 0.11–0.12 ns |
+| `iter_buffered::<1024>().fold` | 0.05–0.09 ns | 0.11–0.12 ns |
+| Copy out in chunks | 0.09–0.11 ns | 0.06–0.11 ns |
+| `collect` into a new `Vec<i64>` | 0.07–0.12 ns | 0.61–0.74 ns |
+
+`get(i)` for every index is not shown: the compiler sees that the loop adds the same value `len` times and removes the loop, so the benchmark measures nothing.
+
 ### Default and native builds
 
 Time per value for 4.2 M values. The Apple M5 Max's default build already targets `apple-m1`, so a native build changes little there.
@@ -147,6 +173,8 @@ Apple M5 Max:
 | `collect` into a new `Vec<i64>` | 0.12 ns | 0.79–0.99 ns | 0.12 ns | 0.78–1.1 ns |
 
 ## Equal memory
+
+Constant data is not part of this comparison. It takes no memory per element, so it cannot be filled to a memory budget, and it never leaves the L1 however many values it holds.
 
 Both containers in the same cache level, so this is the decoding cost alone. Time per value, default build unless noted.
 
@@ -204,6 +232,8 @@ Apple M5 Max:
 | `pack`, few distinct values | 430–530 M values/s |
 | `pack`, many distinct values | 118–146 M values/s (bound by the hash table) |
 | `to_bytes` and `from_bytes` | 40–100 GB/s at every size, including 67 M values; `from_bytes` of Dictionary data is the slowest, at 40–54 GB/s |
+| `pack`, one value (`Constant`) | 7.8–8.0 G values/s: only the pass that finds the minimum and the maximum (measured 2026-12-04) |
+| `to_bytes` and `from_bytes`, `Constant` | about 3 ns at every size: 18 bytes, however many values |
 | Peak memory during `pack` | the same as above; it does not depend on the machine |
 
 ## Reading the results

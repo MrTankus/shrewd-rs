@@ -1173,6 +1173,12 @@ mod tests {
         }
     }
 
+    impl IntoShrewd for ConstantCompressor {
+        fn into_shrewd(self) -> Shrewd {
+            Shrewd(Inner::Constant(self))
+        }
+    }
+
     /// Encodes `compressor`, decodes the bytes, and checks the copy holds exactly `data`
     /// and re-encodes to the same bytes.
     fn assert_round_trip<C: Compressor + IntoShrewd>(compressor: C, data: &[i64], label: &str) {
@@ -1248,6 +1254,70 @@ mod tests {
             assert_eq!(compressor.index_size, width, "{data:?}");
             assert_round_trip(compressor, &data, &format!("Dictionary {width:?}"));
         }
+    }
+
+    #[test]
+    fn test_constant_compressor_round_trip() {
+        // Lengths around the iterator's block size, so reads cross block boundaries.
+        let lens = [
+            1,
+            2,
+            BLOCK_SIZE - 1,
+            BLOCK_SIZE,
+            BLOCK_SIZE + 1,
+            2 * BLOCK_SIZE + 1,
+            1000,
+        ];
+        for value in [0, 7, -1, i64::MIN, i64::MAX] {
+            for len in lens {
+                let data = vec![value; len];
+                let compressor = ConstantCompressor::pack(data.clone());
+                assert_eq!(compressor.len(), len);
+                assert_round_trip(compressor, &data, &format!("Constant {value} x {len}"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_constant_uses_no_heap_memory() {
+        for len in [1, 1000, 1_000_000] {
+            let packed = Shrewd::pack(vec![-42; len]);
+            assert!(matches!(packed.0, Inner::Constant(_)), "len {len}");
+            assert_eq!(packed.memory_size(), size_of::<Shrewd>(), "len {len}");
+            assert_eq!(
+                packed.to_bytes().len(),
+                HEADER_SIZE + LEN_SIZE + size_of::<i64>()
+            );
+        }
+    }
+
+    /// A Constant length is not backed by any data, so `from_bytes` accepts any length, and
+    /// reading such a vector must still work without allocating or panicking.
+    #[test]
+    fn test_constant_accepts_any_length() {
+        let mut bytes = ConstantCompressor::pack(vec![5; 3]).to_bytes();
+        let huge = usize::MAX;
+        bytes[HEADER_SIZE..HEADER_SIZE + LEN_SIZE].copy_from_slice(&(huge as u64).to_le_bytes());
+
+        let packed = Shrewd::from_bytes(&bytes).unwrap();
+        assert_eq!(packed.compressor_type(), CompressorType::Constant);
+        assert_eq!(packed.len(), huge);
+        assert_eq!(packed.get(0), Some(5));
+        assert_eq!(packed.get(huge - 1), Some(5));
+        assert_eq!(packed.get(huge), None);
+
+        let mut out = [0i64; 4];
+        assert_eq!(packed.decode_into(huge - 2, &mut out), 2);
+        assert_eq!(out, [5, 5, 0, 0]);
+        assert_eq!(packed.iter().nth(huge - 1), Some(5));
+        assert_eq!(packed.iter().skip(huge - 1).count(), 1);
+
+        // A length of 0 is valid too: an empty vector.
+        bytes[HEADER_SIZE..HEADER_SIZE + LEN_SIZE].copy_from_slice(&0u64.to_le_bytes());
+        let empty = Shrewd::from_bytes(&bytes).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.get(0), None);
+        assert_eq!(empty.iter().next(), None);
     }
 
     /// `decode_into` must return exactly what `get` returns, for starts inside, at and past the
@@ -1400,7 +1470,9 @@ mod tests {
         assert_truncation_is_eof(SizeCompressor::pack(data.clone()), "Size");
         assert_truncation_is_eof(OffsetCompressor::pack(data.clone()), "Offset");
         assert_truncation_is_eof(DictionaryCompressor::pack(data.clone()), "Dictionary");
+        assert_truncation_is_eof(ConstantCompressor::pack(vec![7; 5]), "Constant");
         assert_truncation_is_eof(Shrewd::pack(data), "Shrewd");
+        assert_truncation_is_eof(Shrewd::pack(vec![7; 5]), "Shrewd Constant");
     }
 
     #[test]
@@ -1415,6 +1487,22 @@ mod tests {
         assert_eq!(
             Shrewd::from_bytes(&[FORMAT_VERSION, 9]).err(),
             Some(DecodeError::InvalidCompressorType(9))
+        );
+
+        // Constant bytes are 18 long, enough to be misread as another encoding if the header
+        // were not checked.
+        let constant = ConstantCompressor::pack(vec![1; 3]).to_bytes();
+        assert_eq!(
+            SizeCompressor::from_bytes(&constant).err(),
+            Some(DecodeError::InvalidCompressorType(
+                CompressorType::Constant as u8
+            ))
+        );
+        assert_eq!(
+            ConstantCompressor::from_bytes(&bytes).err(),
+            Some(DecodeError::InvalidCompressorType(
+                CompressorType::Size as u8
+            ))
         );
     }
 
@@ -1469,6 +1557,16 @@ mod tests {
             DictionaryCompressor::pack(vec![7, -7, 7]).to_bytes(),
             dictionary
         );
+
+        let constant = [
+            1, 4, // version, Constant
+            3, 0, 0, 0, 0, 0, 0, 0, // length: 3 (u64)
+            0xF9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // value: -7 (i64)
+        ];
+        assert_eq!(
+            ConstantCompressor::pack(vec![-7, -7, -7]).to_bytes(),
+            constant
+        );
     }
 
     #[test]
@@ -1514,6 +1612,11 @@ mod tests {
         let compressor = Shrewd::pack(dictionary_data.clone());
         assert!(matches!(compressor.0, Inner::Dictionary(_)));
         assert_round_trip(compressor, &dictionary_data, "Shrewd Dictionary");
+
+        let constant_data: Vec<i64> = vec![-5_000_000_000; 1000];
+        let compressor = Shrewd::pack(constant_data.clone());
+        assert!(matches!(compressor.0, Inner::Constant(_)));
+        assert_round_trip(compressor, &constant_data, "Shrewd Constant");
 
         assert_round_trip(Shrewd::pack(vec![]), &[], "Shrewd empty");
     }

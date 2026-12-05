@@ -10,7 +10,7 @@ use std::mem::size_of;
 use super::codec::Reader;
 use super::compressors::{F64_TAG, FORMAT_VERSION, SCALE_BITS};
 use super::errors::DecodeError;
-use super::{Compressor, CompressorType, Inner};
+use super::{Compressor, CompressorType, IntRepr};
 
 /// The most decimal places tried. 10^18 is exact as an `f64`, and an `i64` holds every 18-digit
 /// number.
@@ -127,7 +127,7 @@ fn decimal_places(values: &[f64]) -> Option<u8> {
 /// What a `Shrewd<f64>` holds: the integers the values were turned into, and how.
 #[derive(Debug)]
 pub struct FloatRepr {
-    ints: Inner,
+    ints: IntRepr,
     scale: Scale,
 }
 
@@ -160,7 +160,7 @@ impl Compressor for FloatRepr {
             }
         };
         FloatRepr {
-            ints: Inner::pack(ints),
+            ints: IntRepr::pack(ints),
             scale,
         }
     }
@@ -175,8 +175,8 @@ impl Compressor for FloatRepr {
     }
 
     fn memory_size(&self) -> usize {
-        // `Inner` counts its own size; replace it with the size of the whole representation.
-        self.ints.memory_size() - size_of::<Inner>() + size_of::<Self>()
+        // `IntRepr` counts its own size; replace it with the size of the whole representation.
+        self.ints.memory_size() - size_of::<IntRepr>() + size_of::<Self>()
     }
 
     #[inline]
@@ -217,7 +217,7 @@ impl Compressor for FloatRepr {
         }
         let scale = Scale::from_byte(reader.read_u8()?)?;
         let compressor_type = CompressorType::from_tag(reader.read_u8()?)?;
-        let ints = Inner::read_contents(compressor_type, &mut reader)?;
+        let ints = IntRepr::read_contents(compressor_type, &mut reader)?;
         Ok(FloatRepr { ints, scale })
     }
 
@@ -546,7 +546,7 @@ mod tests {
 
     #[test]
     fn test_f64_size() {
-        // The scale byte rounds `Inner` (56 bytes, 8-byte aligned) up to 64.
+        // The scale byte rounds `IntRepr` (56 bytes, 8-byte aligned) up to 64.
         assert_eq!(size_of::<Shrewd<f64>>(), size_of::<Shrewd<i64>>() + 8);
     }
 

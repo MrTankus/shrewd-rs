@@ -3,7 +3,7 @@ use super::errors::DecodeError;
 use super::lookup::{MAX_VALUES, ValueIndex};
 use super::sizes::{DataSize, HyperLogLog, IndexSize};
 use super::{
-    Compressor, CompressorType, ConstantCompressor, DictionaryCompressor, IntRepr,
+    Compressor, CompressorType, ConstantCompressor, DictionaryCompressor, IntCompressor,
     OffsetCompressor, SizeCompressor,
 };
 use std::cmp::max;
@@ -89,15 +89,15 @@ fn decode_alone<E: Encoding>(data: &[u8]) -> Result<E, DecodeError> {
     E::read_contents(&mut reader)
 }
 
-impl IntRepr {
+impl IntCompressor {
     /// The number of bytes `write_tagged` writes.
     pub(crate) fn tagged_len(&self) -> usize {
         size_of::<u8>()
             + match self {
-                IntRepr::Size(c) => c.contents_len(),
-                IntRepr::Offset(c) => c.contents_len(),
-                IntRepr::Dictionary(c) => c.contents_len(),
-                IntRepr::Constant(c) => c.contents_len(),
+                IntCompressor::Size(c) => c.contents_len(),
+                IntCompressor::Offset(c) => c.contents_len(),
+                IntCompressor::Dictionary(c) => c.contents_len(),
+                IntCompressor::Constant(c) => c.contents_len(),
             }
     }
 
@@ -105,10 +105,10 @@ impl IntRepr {
     pub(crate) fn write_tagged(&self, out: &mut Vec<u8>) {
         out.push(self.compressor_type() as u8);
         match self {
-            IntRepr::Size(c) => c.write_contents(out),
-            IntRepr::Offset(c) => c.write_contents(out),
-            IntRepr::Dictionary(c) => c.write_contents(out),
-            IntRepr::Constant(c) => c.write_contents(out),
+            IntCompressor::Size(c) => c.write_contents(out),
+            IntCompressor::Offset(c) => c.write_contents(out),
+            IntCompressor::Dictionary(c) => c.write_contents(out),
+            IntCompressor::Constant(c) => c.write_contents(out),
         }
     }
 
@@ -118,13 +118,15 @@ impl IntRepr {
         reader: &mut Reader<'_>,
     ) -> Result<Self, DecodeError> {
         match compressor_type {
-            CompressorType::Size => SizeCompressor::read_contents(reader).map(IntRepr::Size),
-            CompressorType::Offset => OffsetCompressor::read_contents(reader).map(IntRepr::Offset),
+            CompressorType::Size => SizeCompressor::read_contents(reader).map(IntCompressor::Size),
+            CompressorType::Offset => {
+                OffsetCompressor::read_contents(reader).map(IntCompressor::Offset)
+            }
             CompressorType::Dictionary => {
-                DictionaryCompressor::read_contents(reader).map(IntRepr::Dictionary)
+                DictionaryCompressor::read_contents(reader).map(IntCompressor::Dictionary)
             }
             CompressorType::Constant => {
-                ConstantCompressor::read_contents(reader).map(IntRepr::Constant)
+                ConstantCompressor::read_contents(reader).map(IntCompressor::Constant)
             }
         }
     }
@@ -138,21 +140,21 @@ impl IntRepr {
         f: impl Fn(i64) -> T,
     ) -> usize {
         match self {
-            IntRepr::Size(c) => c.decode_map_into(start, out, f),
-            IntRepr::Offset(c) => c.decode_map_into(start, out, f),
-            IntRepr::Dictionary(c) => c.decode_map_into(start, out, f),
-            IntRepr::Constant(c) => c.decode_map_into(start, out, f),
+            IntCompressor::Size(c) => c.decode_map_into(start, out, f),
+            IntCompressor::Offset(c) => c.decode_map_into(start, out, f),
+            IntCompressor::Dictionary(c) => c.decode_map_into(start, out, f),
+            IntCompressor::Constant(c) => c.decode_map_into(start, out, f),
         }
     }
 }
 
 // Chooses the encoding for `i64` values, and forwards every operation to the one it holds.
-impl Compressor for IntRepr {
+impl Compressor for IntCompressor {
     type Value = i64;
 
     fn pack(mut v: Vec<i64>) -> Self {
         if v.is_empty() {
-            return IntRepr::Size(SizeCompressor::pack(v));
+            return IntCompressor::Size(SizeCompressor::pack(v));
         }
 
         // Pass 1: the minimum and maximum. Written without branches so that it vectorizes.
@@ -161,7 +163,7 @@ impl Compressor for IntRepr {
             .fold((i64::MAX, i64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
 
         if min_val == max_val {
-            return IntRepr::Constant(ConstantCompressor::_compress(min_val, v.len()));
+            return IntCompressor::Constant(ConstantCompressor::_compress(min_val, v.len()));
         }
 
         let size_width = max(DataSize::calculate(min_val), DataSize::calculate(max_val));
@@ -180,7 +182,7 @@ impl Compressor for IntRepr {
             let index_size = IndexSize::calculate(lookup.len() - 1);
             let dictionary_bytes = v.len() * index_size as usize + lookup.len() * size_of::<i64>();
             if dictionary_bytes < plain_bytes {
-                return IntRepr::Dictionary(DictionaryCompressor::from_indices(
+                return IntCompressor::Dictionary(DictionaryCompressor::from_indices(
                     v, lookup, index_size,
                 ));
             }
@@ -188,19 +190,19 @@ impl Compressor for IntRepr {
         }
 
         if offset_width < size_width {
-            IntRepr::Offset(OffsetCompressor::_compress(v, center, offset_width))
+            IntCompressor::Offset(OffsetCompressor::_compress(v, center, offset_width))
         } else {
-            IntRepr::Size(SizeCompressor::_compress(v, size_width))
+            IntCompressor::Size(SizeCompressor::_compress(v, size_width))
         }
     }
 
     #[inline(always)]
     fn get(&self, index: usize) -> Option<i64> {
         match self {
-            IntRepr::Size(c) => c.get(index),
-            IntRepr::Offset(c) => c.get(index),
-            IntRepr::Dictionary(c) => c.get(index),
-            IntRepr::Constant(c) => c.get(index),
+            IntCompressor::Size(c) => c.get(index),
+            IntCompressor::Offset(c) => c.get(index),
+            IntCompressor::Dictionary(c) => c.get(index),
+            IntCompressor::Constant(c) => c.get(index),
         }
     }
 
@@ -208,30 +210,30 @@ impl Compressor for IntRepr {
     fn memory_size(&self) -> usize {
         // Includes the small stack-overhead variant size of the tracking enum container itself
         match self {
-            IntRepr::Size(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
-            IntRepr::Offset(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
-            IntRepr::Dictionary(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
-            IntRepr::Constant(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
+            IntCompressor::Size(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
+            IntCompressor::Offset(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
+            IntCompressor::Dictionary(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
+            IntCompressor::Constant(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
         }
     }
 
     #[inline]
     fn len(&self) -> usize {
         match self {
-            IntRepr::Size(c) => c.len(),
-            IntRepr::Offset(c) => c.len(),
-            IntRepr::Dictionary(c) => c.len(),
-            IntRepr::Constant(c) => c.len(),
+            IntCompressor::Size(c) => c.len(),
+            IntCompressor::Offset(c) => c.len(),
+            IntCompressor::Dictionary(c) => c.len(),
+            IntCompressor::Constant(c) => c.len(),
         }
     }
 
     #[inline(always)]
     fn compressor_type(&self) -> CompressorType {
         match self {
-            IntRepr::Size(c) => c.compressor_type(),
-            IntRepr::Offset(c) => c.compressor_type(),
-            IntRepr::Dictionary(c) => c.compressor_type(),
-            IntRepr::Constant(c) => c.compressor_type(),
+            IntCompressor::Size(c) => c.compressor_type(),
+            IntCompressor::Offset(c) => c.compressor_type(),
+            IntCompressor::Dictionary(c) => c.compressor_type(),
+            IntCompressor::Constant(c) => c.compressor_type(),
         }
     }
 
@@ -1145,7 +1147,7 @@ mod tests {
         let compressed_vec = Shrewd::pack(data_for_dictionary_compressor.clone());
 
         assert!(
-            matches!(compressed_vec.0, IntRepr::Dictionary(_)),
+            matches!(compressed_vec.0, IntCompressor::Dictionary(_)),
             "Expected Dictionary compressor, but a different strategy was chosen!"
         );
 
@@ -1170,7 +1172,7 @@ mod tests {
         let compressed_vec = Shrewd::pack(data_for_offset_compressor.clone());
 
         assert!(
-            matches!(compressed_vec.0, IntRepr::Offset(_)),
+            matches!(compressed_vec.0, IntCompressor::Offset(_)),
             "Expected Offset compressor, but a different strategy was chosen!"
         );
 
@@ -1186,7 +1188,7 @@ mod tests {
         let compressed_vec = Shrewd::pack(data_for_size_compression.clone());
 
         assert!(
-            matches!(compressed_vec.0, IntRepr::Size(_)),
+            matches!(compressed_vec.0, IntCompressor::Size(_)),
             "Expected Size compressor, but a different strategy was chosen!"
         );
 
@@ -1281,7 +1283,7 @@ mod tests {
         data.push(250);
         let compressed_vec = Shrewd::pack(data.clone());
         assert!(
-            matches!(compressed_vec.0, IntRepr::Offset(_)),
+            matches!(compressed_vec.0, IntCompressor::Offset(_)),
             "Expected Offset compressor, but got {}",
             compressed_vec.compressor_type().as_str()
         );
@@ -1308,25 +1310,25 @@ mod tests {
 
     impl IntoShrewd for SizeCompressor {
         fn into_shrewd(self) -> Shrewd {
-            Shrewd(IntRepr::Size(self))
+            Shrewd(IntCompressor::Size(self))
         }
     }
 
     impl IntoShrewd for OffsetCompressor {
         fn into_shrewd(self) -> Shrewd {
-            Shrewd(IntRepr::Offset(self))
+            Shrewd(IntCompressor::Offset(self))
         }
     }
 
     impl IntoShrewd for DictionaryCompressor {
         fn into_shrewd(self) -> Shrewd {
-            Shrewd(IntRepr::Dictionary(self))
+            Shrewd(IntCompressor::Dictionary(self))
         }
     }
 
     impl IntoShrewd for ConstantCompressor {
         fn into_shrewd(self) -> Shrewd {
-            Shrewd(IntRepr::Constant(self))
+            Shrewd(IntCompressor::Constant(self))
         }
     }
 
@@ -1437,7 +1439,7 @@ mod tests {
     fn test_constant_uses_no_heap_memory() {
         for len in [1, 1000, 1_000_000] {
             let packed = Shrewd::pack(vec![-42; len]);
-            assert!(matches!(packed.0, IntRepr::Constant(_)), "len {len}");
+            assert!(matches!(packed.0, IntCompressor::Constant(_)), "len {len}");
             assert_eq!(packed.memory_size(), size_of::<Shrewd>(), "len {len}");
             assert_eq!(
                 packed.to_bytes().len(),
@@ -1757,20 +1759,20 @@ mod tests {
         let dictionary_data: Vec<i64> = (0..1000).map(|x| (x % 300) << 40).collect();
 
         let compressor = Shrewd::pack(size_data.clone());
-        assert!(matches!(compressor.0, IntRepr::Size(_)));
+        assert!(matches!(compressor.0, IntCompressor::Size(_)));
         assert_round_trip(compressor, &size_data, "Shrewd Size");
 
         let compressor = Shrewd::pack(offset_data.clone());
-        assert!(matches!(compressor.0, IntRepr::Offset(_)));
+        assert!(matches!(compressor.0, IntCompressor::Offset(_)));
         assert_round_trip(compressor, &offset_data, "Shrewd Offset");
 
         let compressor = Shrewd::pack(dictionary_data.clone());
-        assert!(matches!(compressor.0, IntRepr::Dictionary(_)));
+        assert!(matches!(compressor.0, IntCompressor::Dictionary(_)));
         assert_round_trip(compressor, &dictionary_data, "Shrewd Dictionary");
 
         let constant_data: Vec<i64> = vec![-5_000_000_000; 1000];
         let compressor = Shrewd::pack(constant_data.clone());
-        assert!(matches!(compressor.0, IntRepr::Constant(_)));
+        assert!(matches!(compressor.0, IntCompressor::Constant(_)));
         assert_round_trip(compressor, &constant_data, "Shrewd Constant");
 
         assert_round_trip(Shrewd::pack(vec![]), &[], "Shrewd empty");

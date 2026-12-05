@@ -96,7 +96,7 @@ impl Element for i64 {}
 impl Element for f64 {}
 
 mod sealed {
-    use super::{Compressor, IntRepr};
+    use super::{Compressor, IntCompressor};
 
     /// The part of [`Element`](super::Element) that users cannot name or implement: how each
     /// type of value is stored.
@@ -107,11 +107,11 @@ mod sealed {
     }
 
     impl Sealed for i64 {
-        type Repr = IntRepr;
+        type Repr = IntCompressor;
     }
 
     impl Sealed for f64 {
-        type Repr = super::float::FloatRepr;
+        type Repr = super::float::FloatCompressor;
     }
 }
 
@@ -544,10 +544,10 @@ impl<T: Element> FromIterator<T> for Shrewd<T> {
     }
 }
 
-/// What a `Shrewd<i64>` holds, and what a `FloatRepr` keeps its integers in: `i64` values in
+/// What a `Shrewd<i64>` holds, and what a `FloatCompressor` keeps its integers in: `i64` values in
 /// one of the four encodings.
 #[derive(Debug)]
-pub enum IntRepr {
+pub enum IntCompressor {
     Size(SizeCompressor),
     Offset(OffsetCompressor),
     Dictionary(DictionaryCompressor),

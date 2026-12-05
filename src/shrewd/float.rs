@@ -10,7 +10,7 @@ use std::mem::size_of;
 use super::codec::Reader;
 use super::compressors::{F64_TAG, FORMAT_VERSION, SCALE_BITS};
 use super::errors::DecodeError;
-use super::{Compressor, CompressorType, IntRepr};
+use super::{Compressor, CompressorType, IntCompressor};
 
 /// The most decimal places tried. 10^18 is exact as an `f64`, and an `i64` holds every 18-digit
 /// number.
@@ -126,12 +126,12 @@ fn decimal_places(values: &[f64]) -> Option<u8> {
 
 /// What a `Shrewd<f64>` holds: the integers the values were turned into, and how.
 #[derive(Debug)]
-pub struct FloatRepr {
-    ints: IntRepr,
+pub struct FloatCompressor {
+    ints: IntCompressor,
     scale: Scale,
 }
 
-impl FloatRepr {
+impl FloatCompressor {
     /// The number of decimal places the values are stored with, or `None` if they are stored
     /// as bit patterns.
     pub(crate) fn decimal_places(&self) -> Option<u8> {
@@ -142,7 +142,7 @@ impl FloatRepr {
     }
 }
 
-impl Compressor for FloatRepr {
+impl Compressor for FloatCompressor {
     type Value = f64;
 
     fn pack(v: Vec<f64>) -> Self {
@@ -159,8 +159,8 @@ impl Compressor for FloatRepr {
                 (ints, Scale::Bits)
             }
         };
-        FloatRepr {
-            ints: IntRepr::pack(ints),
+        FloatCompressor {
+            ints: IntCompressor::pack(ints),
             scale,
         }
     }
@@ -175,8 +175,8 @@ impl Compressor for FloatRepr {
     }
 
     fn memory_size(&self) -> usize {
-        // `IntRepr` counts its own size; replace it with the size of the whole representation.
-        self.ints.memory_size() - size_of::<IntRepr>() + size_of::<Self>()
+        // `IntCompressor` counts its own size; replace it with the size of this whole struct.
+        self.ints.memory_size() - size_of::<IntCompressor>() + size_of::<Self>()
     }
 
     #[inline]
@@ -217,8 +217,8 @@ impl Compressor for FloatRepr {
         }
         let scale = Scale::from_byte(reader.read_u8()?)?;
         let compressor_type = CompressorType::from_tag(reader.read_u8()?)?;
-        let ints = IntRepr::read_contents(compressor_type, &mut reader)?;
-        Ok(FloatRepr { ints, scale })
+        let ints = IntCompressor::read_contents(compressor_type, &mut reader)?;
+        Ok(FloatCompressor { ints, scale })
     }
 
     #[inline]
@@ -546,7 +546,7 @@ mod tests {
 
     #[test]
     fn test_f64_size() {
-        // The scale byte rounds `IntRepr` (56 bytes, 8-byte aligned) up to 64.
+        // The scale byte rounds `IntCompressor` (56 bytes, 8-byte aligned) up to 64.
         assert_eq!(size_of::<Shrewd<f64>>(), size_of::<Shrewd<i64>>() + 8);
     }
 

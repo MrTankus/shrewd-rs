@@ -1,5 +1,9 @@
 //! How a `Shrewd<f64>` stores its values: each value is turned into an `i64`, and the integers
 //! are packed by the same encodings as `i64` values.
+//!
+//! When every value is a decimal with at most 18 places, such as a price, it is stored as that
+//! decimal's digits: 19.99 becomes 1999 with 2 places, which the integer encodings can store
+//! in 2 bytes. Otherwise each value is stored as its bit pattern.
 
 use std::mem::size_of;
 
@@ -8,24 +12,43 @@ use super::compressors::{F64_TAG, FORMAT_VERSION, SCALE_BITS};
 use super::errors::DecodeError;
 use super::{Compressor, CompressorType, Inner};
 
+/// The most decimal places tried. 10^18 is exact as an `f64`, and an `i64` holds every 18-digit
+/// number.
+pub(crate) const MAX_DECIMAL_PLACES: u8 = 18;
+
+/// 10^0 to 10^18, all exact as `f64`.
+const POWERS_OF_TEN: [f64; MAX_DECIMAL_PLACES as usize + 1] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18,
+];
+
+/// How many values `pack` samples to choose the number of decimal places before it checks them
+/// all.
+const SAMPLE_SIZE: usize = 1024;
+
 /// How the `f64` values were turned into integers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scale {
     /// Each value is stored as its bit pattern, so every value, including `-0.0`, infinities
     /// and NaNs with any payload, comes back exactly.
     Bits,
+    /// Each value `x` is stored as `round(x * 10^places)`, and read back as that integer
+    /// divided by `10^places`. Only used when every value comes back with exactly its bits.
+    Decimal(u8),
 }
 
 impl Scale {
     fn to_byte(self) -> u8 {
         match self {
             Scale::Bits => SCALE_BITS,
+            Scale::Decimal(places) => places,
         }
     }
 
     fn from_byte(byte: u8) -> Result<Self, DecodeError> {
         match byte {
             SCALE_BITS => Ok(Scale::Bits),
+            places @ 0..=MAX_DECIMAL_PLACES => Ok(Scale::Decimal(places)),
             other => Err(DecodeError::InvalidFloatScale(other)),
         }
     }
@@ -36,11 +59,87 @@ fn from_bits(n: i64) -> f64 {
     f64::from_bits(n as u64)
 }
 
+/// The integer that stands for `x` with the power of ten `power`: `x * power`, rounded to the
+/// nearest integer.
+///
+/// Adding and then subtracting 1.5 × 2^52 rounds to the nearest integer (ties to even) using
+/// only IEEE additions, so it gives the same result on every platform and vectorizes without
+/// SSE4.1. It is exact while `|x * power| < 2^51`. Beyond that, or for NaN and infinities, the
+/// integer may be wrong, and the check in `fits` then rejects the value.
+#[inline(always)]
+fn to_decimal(x: f64, power: f64) -> i64 {
+    const ROUNDER: f64 = 6_755_399_441_055_744.0; // 1.5 × 2^52
+    ((x * power + ROUNDER) - ROUNDER) as i64
+}
+
+/// Reads back a value stored with the power of ten `power`. Division is correctly rounded, so
+/// a decimal with at most `places` places comes back as exactly the `f64` it was parsed as.
+/// (Multiplying by `10^-places` instead is faster, but `10^-places` is not exact, and it gets
+/// 14–35% of 1- to 6-place decimals wrong.)
+#[inline(always)]
+fn from_decimal(n: i64, power: f64) -> f64 {
+    n as f64 / power
+}
+
+/// `true` if `x` stored with `places` decimal places reads back with exactly its bits.
+#[inline(always)]
+fn fits(x: f64, places: u8) -> bool {
+    let power = POWERS_OF_TEN[places as usize];
+    from_decimal(to_decimal(x, power), power).to_bits() == x.to_bits()
+}
+
+/// The fewest decimal places with which `x` reads back exactly, if any.
+fn places_needed(x: f64) -> Option<u8> {
+    (0..=MAX_DECIMAL_PLACES).find(|&places| fits(x, places))
+}
+
+/// The number of decimal places with which every value reads back exactly, or `None` if there
+/// is none: a value is NaN, infinite or `-0.0`, has more than 18 places, or is so large or has
+/// so many significant digits that no integer reads back as exactly its bits.
+///
+/// A sample of the values chooses the number of places, so most data that cannot be stored as
+/// decimals is rejected after the sample. Then every value is checked. A value that needs more
+/// places raises the number and the check starts over; this happens at most 18 times.
+fn decimal_places(values: &[f64]) -> Option<u8> {
+    let step = (values.len() / SAMPLE_SIZE).max(1);
+    let mut places = 0;
+    for &x in values.iter().step_by(step) {
+        places = places.max(places_needed(x)?);
+    }
+    'check: loop {
+        for &x in values {
+            if !fits(x, places) {
+                match places_needed(x) {
+                    Some(needed) if needed > places => {
+                        places = needed;
+                        continue 'check;
+                    }
+                    // No number of places fits this value, or it needs fewer places but the
+                    // others make its integer too large to be exact.
+                    _ => return None,
+                }
+            }
+        }
+        return Some(places);
+    }
+}
+
 /// What a `Shrewd<f64>` holds: the integers the values were turned into, and how.
 #[derive(Debug)]
 pub struct FloatRepr {
     ints: Inner,
     scale: Scale,
+}
+
+impl FloatRepr {
+    /// The number of decimal places the values are stored with, or `None` if they are stored
+    /// as bit patterns.
+    pub(crate) fn decimal_places(&self) -> Option<u8> {
+        match self.scale {
+            Scale::Bits => None,
+            Scale::Decimal(places) => Some(places),
+        }
+    }
 }
 
 impl Compressor for FloatRepr {
@@ -49,16 +148,30 @@ impl Compressor for FloatRepr {
     fn pack(v: Vec<f64>) -> Self {
         // `f64` and `i64` have the same size and alignment, so `collect` reuses the input's
         // buffer: nothing is allocated, and peak memory is the same as for `i64` values.
-        let ints: Vec<i64> = v.into_iter().map(|x| x.to_bits() as i64).collect();
+        let (ints, scale): (Vec<i64>, Scale) = match decimal_places(&v) {
+            Some(places) if !v.is_empty() => {
+                let power = POWERS_OF_TEN[places as usize];
+                let ints = v.into_iter().map(|x| to_decimal(x, power)).collect();
+                (ints, Scale::Decimal(places))
+            }
+            _ => {
+                let ints = v.into_iter().map(|x| x.to_bits() as i64).collect();
+                (ints, Scale::Bits)
+            }
+        };
         FloatRepr {
             ints: Inner::pack(ints),
-            scale: Scale::Bits,
+            scale,
         }
     }
 
     #[inline(always)]
     fn get(&self, index: usize) -> Option<f64> {
-        self.ints.get(index).map(from_bits)
+        let n = self.ints.get(index)?;
+        Some(match self.scale {
+            Scale::Bits => from_bits(n),
+            Scale::Decimal(places) => from_decimal(n, POWERS_OF_TEN[places as usize]),
+        })
     }
 
     fn memory_size(&self) -> usize {
@@ -112,6 +225,11 @@ impl Compressor for FloatRepr {
     fn decode_into(&self, start: usize, out: &mut [f64]) -> usize {
         match self.scale {
             Scale::Bits => self.ints.decode_map_into(start, out, from_bits),
+            Scale::Decimal(places) => {
+                let power = POWERS_OF_TEN[places as usize];
+                self.ints
+                    .decode_map_into(start, out, move |n| from_decimal(n, power))
+            }
         }
     }
 }
@@ -149,6 +267,13 @@ mod tests {
 
     fn bits(values: &[f64]) -> Vec<u64> {
         values.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Deterministic values: `len` prices from 0.01 to 299.99, 2 decimal places.
+    fn prices(len: usize) -> Vec<f64> {
+        (0..len)
+            .map(|i| ((i * 7919 + 13) % 29_999 + 1) as f64 / 100.0)
+            .collect()
     }
 
     /// Checks every way of reading `packed` against `expected`, bit for bit.
@@ -192,14 +317,23 @@ mod tests {
         }
     }
 
-    fn assert_round_trip(values: Vec<f64>, expected_type: CompressorType, label: &str) {
+    /// Packs `values`, checks the encoding and the decimal places chosen (`None`: bit
+    /// patterns), and that every read and a trip through bytes gives back exactly `values`.
+    fn assert_round_trip(
+        values: Vec<f64>,
+        expected_type: CompressorType,
+        expected_places: Option<u8>,
+        label: &str,
+    ) -> Shrewd<f64> {
         let packed = Shrewd::pack(values.clone());
         assert_eq!(packed.compressor_type(), expected_type, "{label}: encoding");
+        assert_eq!(packed.decimal_places(), expected_places, "{label}: places");
         assert_reads_exactly(&packed, &values, label);
         let bytes = packed.to_bytes();
+        let scale = expected_places.unwrap_or(SCALE_BITS);
         assert_eq!(
             &bytes[..3],
-            &[FORMAT_VERSION, F64_TAG, SCALE_BITS],
+            &[FORMAT_VERSION, F64_TAG, scale],
             "{label}: header"
         );
         let restored = Shrewd::<f64>::from_bytes(&bytes).unwrap();
@@ -208,34 +342,49 @@ mod tests {
             expected_type,
             "{label}: restored encoding"
         );
+        assert_eq!(
+            restored.decimal_places(),
+            expected_places,
+            "{label}: restored places"
+        );
         assert_reads_exactly(&restored, &values, &format!("{label} (from bytes)"));
         assert_eq!(restored.to_bytes(), bytes, "{label}: re-encoded bytes");
+        packed
     }
+
+    // ---- Bit patterns ----------------------------------------------------------------------
 
     #[test]
     fn test_edge_values_round_trip_exactly() {
-        // 19 distinct values in 19: no dictionary pays off, so they are stored at full width.
-        assert_round_trip(edge_values(), CompressorType::Size, "edge values");
+        // NaN, infinities and -0.0 have no decimal form; 19 distinct values in 19 are stored at
+        // full width.
+        assert_round_trip(edge_values(), CompressorType::Size, None, "edge values");
     }
 
     #[test]
     fn test_repeated_edge_values_use_a_dictionary() {
         let values = edge_values().repeat(50);
-        assert_round_trip(values, CompressorType::Dictionary, "repeated edge values");
+        assert_round_trip(
+            values,
+            CompressorType::Dictionary,
+            None,
+            "repeated edge values",
+        );
     }
 
     #[test]
     fn test_one_value_everywhere_is_constant() {
-        for value in [
-            0.0,
-            -0.0,
-            2.5,
-            f64::NAN,
-            f64::from_bits(0xFFF8_DEAD_BEEF_0001),
-        ] {
+        let cases = [
+            (0.0, Some(0)),
+            (2.5, Some(1)),
+            (-0.0, None),
+            (f64::NAN, None),
+            (f64::from_bits(0xFFF8_DEAD_BEEF_0001), None),
+        ];
+        for (value, places) in cases {
             let label = format!("constant {:#x}", value.to_bits());
-            assert_round_trip(vec![value; 1000], CompressorType::Constant, &label);
-            let packed = Shrewd::pack(vec![value; 1000]);
+            let packed =
+                assert_round_trip(vec![value; 1000], CompressorType::Constant, places, &label);
             assert_eq!(
                 packed.memory_size(),
                 size_of::<Shrewd<f64>>(),
@@ -246,20 +395,10 @@ mod tests {
 
     #[test]
     fn test_signed_zeros_are_different_values() {
-        // `0.0 == -0.0`, but their bits differ, so they are not one constant.
+        // `0.0 == -0.0`, but their bits differ, so they are not one constant, and -0.0 has no
+        // decimal form: it would come back as 0.0.
         let values: Vec<f64> = [0.0, -0.0].repeat(500);
-        assert_round_trip(values, CompressorType::Dictionary, "signed zeros");
-    }
-
-    #[test]
-    fn test_few_distinct_values_use_a_dictionary() {
-        let rates = [0.05, 0.075, 0.1, 0.125, 0.2];
-        let values: Vec<f64> = (0..10_000).map(|i| rates[i * 7 % rates.len()]).collect();
-        let packed = Shrewd::pack(values.clone());
-        assert_eq!(packed.compressor_type(), CompressorType::Dictionary);
-        // 1 byte per value, plus the table: an eighth of a Vec<f64>.
-        assert!(packed.memory_size() < values.len() + 200);
-        assert_round_trip(values, CompressorType::Dictionary, "rates");
+        assert_round_trip(values, CompressorType::Dictionary, None, "signed zeros");
     }
 
     #[test]
@@ -269,18 +408,146 @@ mod tests {
         let values: Vec<f64> = (0..5_000)
             .map(|_| rng.random::<f64>() * 1e6 - 5e5)
             .collect();
-        let packed = Shrewd::pack(values.clone());
+        let packed = assert_round_trip(values.clone(), CompressorType::Size, None, "random");
         assert_eq!(
             packed.memory_size(),
             values.len() * 8 + size_of::<Shrewd<f64>>()
         );
-        assert_round_trip(values, CompressorType::Size, "random");
+    }
+
+    // ---- Decimals ----------------------------------------------------------------------------
+
+    #[test]
+    fn test_prices_take_two_bytes() {
+        let values = prices(10_000);
+        // 1 to 29,999 hundredths fit in an i16.
+        let packed = assert_round_trip(values.clone(), CompressorType::Size, Some(2), "prices");
+        assert_eq!(
+            packed.memory_size(),
+            values.len() * 2 + size_of::<Shrewd<f64>>()
+        );
     }
 
     #[test]
-    fn test_f64_takes_no_more_memory_than_i64() {
-        // The scale fits in spare bits of the encoding enum, so it costs nothing.
-        assert_eq!(size_of::<Shrewd<f64>>(), size_of::<Shrewd<i64>>());
+    fn test_temperatures_in_a_narrow_band_take_one_byte() {
+        // 15.0 to 40.4 °C in tenths: 150 to 404, a range that fits in one byte.
+        let values: Vec<f64> = (0..10_000)
+            .map(|i| (150 + i * 37 % 255) as f64 / 10.0)
+            .collect();
+        let packed = assert_round_trip(
+            values.clone(),
+            CompressorType::Offset,
+            Some(1),
+            "temperatures",
+        );
+        assert_eq!(
+            packed.memory_size(),
+            values.len() + size_of::<Shrewd<f64>>()
+        );
+    }
+
+    #[test]
+    fn test_few_distinct_decimals_take_one_byte() {
+        let rates = [0.05, 0.075, 0.1, 0.125, 0.2];
+        let values: Vec<f64> = (0..10_000).map(|i| rates[i * 7 % rates.len()]).collect();
+        // Thousandths 50 to 200: a narrow band, so no table is needed.
+        let packed = assert_round_trip(values.clone(), CompressorType::Offset, Some(3), "rates");
+        assert_eq!(
+            packed.memory_size(),
+            values.len() + size_of::<Shrewd<f64>>()
+        );
+    }
+
+    #[test]
+    fn test_whole_numbers_use_no_decimal_places() {
+        let values: Vec<f64> = (0..1_000).map(|i| (i * 3 - 1_500) as f64).collect();
+        assert_round_trip(values, CompressorType::Size, Some(0), "whole numbers");
+    }
+
+    #[test]
+    fn test_places_are_the_most_any_value_needs() {
+        // 0.375 needs 3 places, so 0.5 and 2.0 are stored with 3 too: 500, 375 and 2000.
+        let values = vec![0.5, 0.375, 2.0];
+        assert_round_trip(values, CompressorType::Size, Some(3), "most places");
+    }
+
+    #[test]
+    fn test_many_significant_digits_still_read_back_exactly() {
+        // 0.1 + 0.2 is 0.30000000000000004: 17 significant digits. Past 2^51 the rounding in
+        // `to_decimal` may be off, so whether a number of places is found depends on the value;
+        // the check guarantees that either way every value reads back exactly. The integers need
+        // all 8 bytes.
+        let values = vec![0.5, 0.1 + 0.2, 0.25];
+        let packed = Shrewd::pack(values.clone());
+        assert_reads_exactly(&packed, &values, "0.1 + 0.2");
+        assert_eq!(packed.memory_size(), 3 * 8 + size_of::<Shrewd<f64>>());
+        let restored = Shrewd::<f64>::from_bytes(&packed.to_bytes()).unwrap();
+        assert_reads_exactly(&restored, &values, "0.1 + 0.2 (from bytes)");
+    }
+
+    #[test]
+    fn test_a_value_the_sample_misses_raises_the_places() {
+        // 100,000 values sample one in 97, so index 50,001 is not sampled: its 3 places are only
+        // found by the full check.
+        let mut values: Vec<f64> = (0..100_000).map(|i| (i % 1000) as f64 / 10.0).collect();
+        values[50_001] = 12.345;
+        assert_ne!(
+            50_001 % (values.len() / SAMPLE_SIZE),
+            0,
+            "the value is not sampled"
+        );
+        // 1,001 distinct values from 0 to 99,900 thousandths: a 2-byte dictionary beats 4-byte
+        // integers.
+        assert_round_trip(
+            values,
+            CompressorType::Dictionary,
+            Some(3),
+            "unsampled value",
+        );
+    }
+
+    #[test]
+    fn test_one_value_without_a_decimal_form_stores_all_as_bits() {
+        for (bad, label) in [
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "infinity"),
+            (-0.0, "-0.0"),
+            (1.0 / 3.0, "a third"),
+            (1e300, "too large"),
+            (f64::from_bits(1), "subnormal"),
+        ] {
+            let mut values = prices(4096);
+            values[4000] = bad;
+            let packed = Shrewd::pack(values.clone());
+            assert_eq!(packed.decimal_places(), None, "{label}");
+            assert_reads_exactly(&packed, &values, label);
+        }
+    }
+
+    #[test]
+    fn test_decimal_detection_edges() {
+        assert_eq!(decimal_places(&[]), Some(0));
+        assert_eq!(decimal_places(&[0.0]), Some(0));
+        assert_eq!(decimal_places(&[-0.0]), None);
+        assert_eq!(decimal_places(&[1e-18]), Some(18));
+        assert_eq!(decimal_places(&[1e-19]), None);
+        // The largest whole number whose integer is still exact, and the next ones.
+        assert_eq!(decimal_places(&[2f64.powi(51) - 1.0]), Some(0));
+        assert_eq!(decimal_places(&[-(2f64.powi(51) - 1.0)]), Some(0));
+        // Large integers may still fit, or not; either way the result must read back exactly.
+        for x in [2f64.powi(52), 2f64.powi(60), 9.2e18, -9.2e18, 1e19] {
+            if let Some(places) = decimal_places(&[x]) {
+                assert!(fits(x, places), "{x}");
+            }
+        }
+    }
+
+    // ---- Shared ------------------------------------------------------------------------------
+
+    #[test]
+    fn test_f64_size() {
+        // The scale byte rounds `Inner` (56 bytes, 8-byte aligned) up to 64.
+        assert_eq!(size_of::<Shrewd<f64>>(), size_of::<Shrewd<i64>>() + 8);
     }
 
     #[test]
@@ -304,14 +571,20 @@ mod tests {
 
     #[test]
     fn test_byte_format() {
-        // Three times 1.5: version 1, the f64 marker, the bit-pattern scale, then a Constant
-        // encoding (4) of the bits: the count and the value.
-        let mut expected = vec![1, 5, 0xFF, 4];
+        // Three times 1.5: version 1, the f64 marker, 1 decimal place, then a Constant encoding
+        // (4) of the integer 15: the count and the value.
+        let mut expected = vec![1, 5, 1, 4];
         expected.extend_from_slice(&3u64.to_le_bytes());
-        expected.extend_from_slice(&1.5f64.to_bits().to_le_bytes());
+        expected.extend_from_slice(&15i64.to_le_bytes());
         assert_eq!(Shrewd::pack(vec![1.5f64; 3]).to_bytes(), expected);
         let restored = Shrewd::<f64>::from_bytes(&expected).unwrap();
         assert_eq!(restored.iter().collect::<Vec<_>>(), [1.5; 3]);
+
+        // Three NaNs: the bit-pattern scale (255), then the bits.
+        let mut expected = vec![1, 5, 0xFF, 4];
+        expected.extend_from_slice(&3u64.to_le_bytes());
+        expected.extend_from_slice(&f64::NAN.to_bits().to_le_bytes());
+        assert_eq!(Shrewd::pack(vec![f64::NAN; 3]).to_bytes(), expected);
     }
 
     #[test]
@@ -352,12 +625,19 @@ mod tests {
             Some(DecodeError::InvalidCompressorType(9))
         );
 
-        let mut unknown_scale = bytes.clone();
-        unknown_scale[2] = 7;
-        assert_eq!(
-            Shrewd::<f64>::from_bytes(&unknown_scale).err(),
-            Some(DecodeError::InvalidFloatScale(7))
-        );
+        for scale in [MAX_DECIMAL_PLACES + 1, 100, SCALE_BITS - 1] {
+            let mut unknown_scale = bytes.clone();
+            unknown_scale[2] = scale;
+            assert_eq!(
+                Shrewd::<f64>::from_bytes(&unknown_scale).err(),
+                Some(DecodeError::InvalidFloatScale(scale))
+            );
+        }
+        // Any number of places up to 18 is valid, and only changes how the integers are read.
+        let mut more_places = bytes.clone();
+        more_places[2] = MAX_DECIMAL_PLACES;
+        let restored = Shrewd::<f64>::from_bytes(&more_places).unwrap();
+        assert_eq!(restored.get(0), Some(15.0 / 1e18));
 
         let mut unknown_encoding = bytes;
         unknown_encoding[3] = 9;
@@ -373,6 +653,7 @@ mod tests {
             vec![1.5f64; 3],
             edge_values(),
             edge_values().repeat(20),
+            prices(100),
             vec![],
         ] {
             let bytes = Shrewd::pack(values).to_bytes();
@@ -389,7 +670,12 @@ mod tests {
 
     #[test]
     fn test_to_bytes_allocates_exactly() {
-        for values in [vec![1.5f64; 3], edge_values(), edge_values().repeat(20)] {
+        for values in [
+            vec![1.5f64; 3],
+            edge_values(),
+            edge_values().repeat(20),
+            prices(100),
+        ] {
             let bytes = Shrewd::pack(values).to_bytes();
             assert_eq!(bytes.len(), bytes.capacity());
         }
@@ -399,6 +685,7 @@ mod tests {
     fn test_iterator_skips_without_decoding() {
         let values: Vec<f64> = (0..1000).map(|i| i as f64 * 0.5).collect();
         let packed = Shrewd::pack(values.clone());
+        assert_eq!(packed.decimal_places(), Some(1));
         assert_eq!(packed.iter().nth(777), Some(values[777]));
         assert_eq!(packed.iter().last(), Some(values[999]));
         assert_eq!(packed.iter().skip(10).len(), 990);

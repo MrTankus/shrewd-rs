@@ -3,8 +3,9 @@ mod common;
 use std::fmt;
 
 use common::{
-    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64Random, LENS, ManyDistinct,
-    Offset, Packed, RANDOM_READS, READ_LENS, Rng, Size, Subject, Value, chase, reduce,
+    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64Price, F64PriceWithNan,
+    F64Random, F64Temperature, LENS, ManyDistinct, Offset, Packed, RANDOM_READS, READ_LENS, Rng,
+    Size, Subject, Value, chase, reduce,
 };
 use divan::counter::{BytesCount, ItemsCount};
 use divan::{AllocProfiler, Bencher, black_box};
@@ -22,7 +23,10 @@ fn main() {
 // ---------------------------------------------------------------------------------------------
 
 #[divan::bench(
-    types = [Size, Offset, Dictionary, ManyDistinct, Constant, F64Dictionary, F64Constant, F64Random],
+    types = [
+        Size, Offset, Dictionary, ManyDistinct, Constant,
+        F64Price, F64Temperature, F64Dictionary, F64Constant, F64Random, F64PriceWithNan,
+    ],
     args = LENS
 )]
 fn pack<D: Dataset>(bencher: Bencher, len: usize) {
@@ -35,7 +39,10 @@ fn pack<D: Dataset>(bencher: Bencher, len: usize) {
 }
 
 #[divan::bench(
-    types = [Size, Offset, Dictionary, Constant, F64Dictionary, F64Constant, F64Random],
+    types = [
+        Size, Offset, Dictionary, Constant,
+        F64Price, F64Temperature, F64Dictionary, F64Constant, F64Random,
+    ],
     args = READ_LENS
 )]
 fn to_bytes<D: Dataset>(bencher: Bencher, len: usize) {
@@ -46,7 +53,10 @@ fn to_bytes<D: Dataset>(bencher: Bencher, len: usize) {
 }
 
 #[divan::bench(
-    types = [Size, Offset, Dictionary, Constant, F64Dictionary, F64Constant, F64Random],
+    types = [
+        Size, Offset, Dictionary, Constant,
+        F64Price, F64Temperature, F64Dictionary, F64Constant, F64Random,
+    ],
     args = READ_LENS
 )]
 fn from_bytes<D: Dataset>(bencher: Bencher, len: usize) {
@@ -238,6 +248,8 @@ comparisons!(
     f64_equal_elements,
     [
         Vec<f64>,
+        Packed<F64Price>,
+        Packed<F64Temperature>,
         Packed<F64Dictionary>,
         Packed<F64Constant>,
         Packed<F64Random>,
@@ -248,7 +260,13 @@ comparisons!(
 );
 comparisons!(
     f64_equal_memory,
-    [Vec<f64>, Packed<F64Dictionary>, Packed<F64Random>],
+    [
+        Vec<f64>,
+        Packed<F64Price>,
+        Packed<F64Temperature>,
+        Packed<F64Dictionary>,
+        Packed<F64Random>,
+    ],
     Budget,
     BUDGETS,
     by_memory

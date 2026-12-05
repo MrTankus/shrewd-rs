@@ -56,6 +56,8 @@ pub trait Value: Element + Copy + Default + Debug + Send + Sync + 'static {
     fn mix(self) -> u64;
     /// The values a plain `Vec` of this type is built from.
     fn vec_data(len: usize) -> Vec<Self>;
+    /// `Shrewd::decimal_places` for `f64`; always `None` for `i64`.
+    fn decimal_places(packed: &Shrewd<Self>) -> Option<u8>;
 }
 
 impl Value for i64 {
@@ -71,6 +73,10 @@ impl Value for i64 {
 
     fn vec_data(len: usize) -> Vec<Self> {
         Size::generate(len)
+    }
+
+    fn decimal_places(_packed: &Shrewd<Self>) -> Option<u8> {
+        None
     }
 }
 
@@ -88,6 +94,10 @@ impl Value for f64 {
     fn vec_data(len: usize) -> Vec<Self> {
         F64Random::generate(len)
     }
+
+    fn decimal_places(packed: &Shrewd<Self>) -> Option<u8> {
+        packed.decimal_places()
+    }
 }
 
 pub trait Dataset {
@@ -97,6 +107,8 @@ pub trait Dataset {
     const LABEL: &'static str = Self::STRATEGY;
     /// Bytes each element takes once packed, used to size the equal-memory benchmarks.
     const PACKED_BYTES_PER_ELEMENT: usize;
+    /// For `f64` datasets, the number of decimal places `pack` must choose (`None`: bit patterns).
+    const DECIMAL_PLACES: Option<u8> = None;
 
     fn value(rng: &mut Rng) -> Self::Value;
 
@@ -185,8 +197,8 @@ impl Dataset for ManyDistinct {
     }
 }
 
-/// 16 `f64` rates such as 0.0625 or 1.4375: few distinct values that are not integers, so they
-/// are packed as a dictionary of their bit patterns.
+/// 16 `f64` rates from 0.0625 to 1.46875, in steps of 0.09375: few distinct values with 5
+/// decimal places, spread too wide for a narrow band, so they are packed as a dictionary.
 pub struct F64Dictionary;
 
 impl Dataset for F64Dictionary {
@@ -194,6 +206,7 @@ impl Dataset for F64Dictionary {
     const STRATEGY: &'static str = "Dictionary";
     const LABEL: &'static str = "F64Dict";
     const PACKED_BYTES_PER_ELEMENT: usize = 1;
+    const DECIMAL_PLACES: Option<u8> = Some(5);
 
     fn value(rng: &mut Rng) -> f64 {
         0.0625 + rng.below(16) as f64 * 0.09375
@@ -208,14 +221,16 @@ impl Dataset for F64Constant {
     const STRATEGY: &'static str = "Constant";
     const LABEL: &'static str = "F64Const";
     const PACKED_BYTES_PER_ELEMENT: usize = 0;
+    const DECIMAL_PLACES: Option<u8> = Some(1);
 
     fn value(_rng: &mut Rng) -> f64 {
         1234.5
     }
 }
 
-/// Uniform `f64` values in -1e6..1e6 with every mantissa bit used: nothing to compress, so they
-/// are stored at 8 bytes each. The worst case, and the overhead of `Shrewd<f64>` over `Vec<f64>`.
+/// Uniform `f64` values in -1e6..1e6 with every mantissa bit used: no decimal form and nothing
+/// to compress, so their bit patterns are stored at 8 bytes each. The worst case, and the
+/// overhead of `Shrewd<f64>` over `Vec<f64>`.
 pub struct F64Random;
 
 impl Dataset for F64Random {
@@ -229,12 +244,67 @@ impl Dataset for F64Random {
     }
 }
 
+/// Prices from 0.01 to 299.99: 2 decimal places, 1 to 29,999 hundredths, so 2 bytes each.
+pub struct F64Price;
+
+impl Dataset for F64Price {
+    type Value = f64;
+    const STRATEGY: &'static str = "Size";
+    const LABEL: &'static str = "F64Price";
+    const PACKED_BYTES_PER_ELEMENT: usize = 2;
+    const DECIMAL_PLACES: Option<u8> = Some(2);
+
+    fn value(rng: &mut Rng) -> f64 {
+        (rng.below(29_999) + 1) as f64 / 100.0
+    }
+}
+
+/// Temperatures from 15.0 to 40.4 in tenths: 150 to 404, a narrow band, so 1 byte each.
+pub struct F64Temperature;
+
+impl Dataset for F64Temperature {
+    type Value = f64;
+    const STRATEGY: &'static str = "Offset";
+    const LABEL: &'static str = "F64Temp";
+    const PACKED_BYTES_PER_ELEMENT: usize = 1;
+    const DECIMAL_PLACES: Option<u8> = Some(1);
+
+    fn value(rng: &mut Rng) -> f64 {
+        (150 + rng.below(255)) as f64 / 10.0
+    }
+}
+
+/// Prices from 0.01 to 99,999.99 with about one value in 1,000 missing, marked by NaN. Without
+/// the NaNs they would be stored as hundredths in 4 bytes each; NaN has no decimal form, so every
+/// value is stored as its bit pattern, at 8 bytes: what a few missing values cost. (The price
+/// range is wide so that the bit patterns are too varied for a dictionary at any length.)
+pub struct F64PriceWithNan;
+
+impl Dataset for F64PriceWithNan {
+    type Value = f64;
+    const STRATEGY: &'static str = "Size";
+    const LABEL: &'static str = "F64PrNaN";
+    const PACKED_BYTES_PER_ELEMENT: usize = 8;
+
+    fn value(rng: &mut Rng) -> f64 {
+        match rng.below(1_000) {
+            0 => f64::NAN,
+            _ => (rng.below(9_999_999) + 1) as f64 / 100.0,
+        }
+    }
+}
+
 pub fn packed<D: Dataset>(len: usize) -> Shrewd<D::Value> {
     let packed = Shrewd::pack(D::generate(len));
     assert_eq!(
         packed.compressor_type().as_str(),
         D::STRATEGY,
         "dataset routed to the wrong strategy (len {len})"
+    );
+    assert_eq!(
+        D::Value::decimal_places(&packed),
+        D::DECIMAL_PLACES,
+        "dataset stored with the wrong number of decimal places (len {len})"
     );
     packed
 }

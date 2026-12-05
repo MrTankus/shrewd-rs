@@ -17,9 +17,9 @@
 //! Every element keeps a fixed position, so reading one element by index takes the same time
 //! no matter where it is.
 //!
-//! `f64` values are turned into their bit patterns and packed by the same encodings, so they
-//! come back exactly. Floating-point data saves memory when it has few distinct values or one
-//! value everywhere.
+//! `f64` values are turned into integers and packed by the same encodings: their decimal digits
+//! when every value is a short decimal, such as a price (19.99 is stored as 1999 with 2 places),
+//! and their bit patterns otherwise. Either way every value comes back with exactly its bits.
 //!
 //! ```
 //! use shrewd_rs::Shrewd;

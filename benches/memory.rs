@@ -5,8 +5,8 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{
-    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64Random, LENS, ManyDistinct,
-    Offset, Size,
+    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64Price, F64PriceWithNan,
+    F64Random, F64Temperature, LENS, ManyDistinct, Offset, Size,
 };
 use shrewd_rs::Shrewd;
 
@@ -192,6 +192,17 @@ fn compare_with_vec() {
             [footprint::<Constant>(small), footprint::<Constant>(large)],
         ),
         (
+            F64Price::LABEL,
+            [footprint::<F64Price>(small), footprint::<F64Price>(large)],
+        ),
+        (
+            F64Temperature::LABEL,
+            [
+                footprint::<F64Temperature>(small),
+                footprint::<F64Temperature>(large),
+            ],
+        ),
+        (
             F64Dictionary::LABEL,
             [
                 footprint::<F64Dictionary>(small),
@@ -287,9 +298,12 @@ fn main() {
         report::<Dictionary>(len);
         report::<ManyDistinct>(len);
         report::<Constant>(len);
+        report::<F64Price>(len);
+        report::<F64Temperature>(len);
         report::<F64Dictionary>(len);
         report::<F64Constant>(len);
         report::<F64Random>(len);
+        report::<F64PriceWithNan>(len);
     }
     compare_with_vec();
 }

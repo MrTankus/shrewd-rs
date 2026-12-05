@@ -2,7 +2,7 @@
 
 `shrewd` stores a `Vec<i64>` in up to 8× less memory (in a fixed 56 bytes when every value is the same) and still lets you read any element by index. It looks at your data, picks the most compact of four encodings, and keeps every value at a fixed position, so a lookup reads one known place in memory (plus one table read for data with few distinct values).
 
-It also stores a `Vec<f64>`, bit for bit, as `Shrewd<f64>`. For now that saves memory when the floating-point data has few distinct values or one value everywhere: see [Floating-Point Values](#-floating-point-values).
+It also stores a `Vec<f64>` as `Shrewd<f64>`, bit for bit. Decimal data such as prices or sensor readings takes 1–2 bytes per value instead of 8: see [Floating-Point Values](#-floating-point-values).
 
 The trade-off: each read costs a little more CPU work than reading a `Vec<i64>`, in exchange for much less memory. When the memory saving changes where your data lives (in a faster cache level, or in RAM instead of on disk), `shrewd` is faster than a `Vec<i64>` as well as smaller. When it doesn't, a `Vec<i64>` is faster.
 
@@ -201,28 +201,35 @@ fn round_trip() -> Result<(), DecodeError> {
 
 ## 🔢 Floating-Point Values
 
-`Shrewd<f64>` works like `Shrewd<i64>`, with the same methods. Each value is stored as its 64-bit pattern, and the patterns are packed by the same four encodings:
+`Shrewd<f64>` works like `Shrewd<i64>`, with the same methods. `pack` turns the values into integers and stores them with the same four encodings:
+
+* **Decimals.** When every value is a decimal with at most 18 places, each one is stored as its digits: 19.99 becomes 1999 with 2 places, and is read back as 1999 / 100. `decimal_places()` tells you the number of places.
+* **Bit patterns** otherwise: each value is stored as its 64 bits.
 
 ```rust
 use shrewd_rs::{CompressorType, Shrewd};
 
-let rates: Vec<f64> = [0.05, 0.075, 0.1].repeat(1_000);
-let packed = Shrewd::pack(rates);
-assert_eq!(packed.compressor_type(), CompressorType::Dictionary); // 1 byte per value
-assert_eq!(packed.get(1), Some(0.075));
+// Prices from 0.01 to 299.99 are 1 to 29,999 hundredths: 2 bytes each instead of 8.
+let prices: Vec<f64> = (1..=29_999).map(|cents| cents as f64 / 100.0).collect();
+let packed = Shrewd::pack(prices);
+assert_eq!(packed.decimal_places(), Some(2));
+assert_eq!(packed.compressor_type(), CompressorType::Size);
+assert_eq!(packed.get(1_998), Some(19.99));
 ```
 
-| Floating-point data | Encoding | Bytes per value (`Vec<f64>`: 8) |
+| Floating-point data | Stored as | Bytes per value (`Vec<f64>`: 8) |
 | :--- | :--- | :--- |
-| One value everywhere (a default, all `NaN`) | `Constant` | 0 (a fixed 56 bytes in all) |
-| Few distinct values (rates, thresholds, categories) | `Dictionary` | 1–4, plus 8 per distinct value |
-| Anything else (prices, measurements, computed values) | `Size` at full width | 8, the same as a `Vec<f64>` |
+| Prices from 0.01 to 299.99 | 2 decimal places, `Size` | 2 |
+| Temperatures in a 25° band, in tenths | 1 decimal place, `Offset` | 1 |
+| One value everywhere (a default, all `NaN`) | `Constant` | 0 (a fixed 64 bytes in all) |
+| Few distinct values (rates, thresholds, categories) | decimals or bits, `Dictionary` (or `Offset` for decimals in a narrow band) | 1–4 |
+| Anything else (computed values, measurements with full precision) | bit patterns at full width | 8, the same as a `Vec<f64>` |
 
-* **Every value comes back exactly,** bit for bit: `-0.0` stays `-0.0`, and NaNs keep their sign and payload. Because values are compared by their bits, `0.0` and `-0.0` count as two distinct values.
-* **No extra memory while packing.** The values are turned into integers inside the input's own buffer.
+* **Every value comes back exactly,** bit for bit. A value is only stored as a decimal if reading it back gives exactly its bits; `pack` checks every value. `-0.0` stays `-0.0`, and NaNs keep their sign and payload.
+* **One value without a decimal form stores the whole vector as bit patterns.** NaN, an infinity, `-0.0`, or a value such as 1/3 has no decimal form. If your data marks missing values with NaN, the decimal saving is lost: the values then take 8 bytes each, unless they have few enough distinct values for a dictionary.
+* **Reading a decimal costs one division** per value, on top of the integer read.
+* **No extra memory while packing.** The values are turned into integers inside the input's own buffer. A `Shrewd<f64>` itself takes 64 bytes, 8 more than a `Shrewd<i64>`.
 * **Bytes know their type.** `to_bytes` marks `f64` data, and reading it as `Shrewd<i64>` (or `i64` bytes as `Shrewd<f64>`) returns `DecodeError::WrongValueType` instead of wrong values.
-
-Storing decimal data such as prices or temperatures in fewer bytes is planned ([#9](https://github.com/MrTankus/shrewd-rs/issues/9)).
 
 ---
 
@@ -324,7 +331,8 @@ A chunk of 4,096 values in a range of 251 takes 4.05 KiB in `shrewd` and 32.02 K
 ## ⚠️ Limitations
 
 * **Packing Dictionary data is the slowest path** (4–40× slower than `Size` or `Offset`, and slower with more distinct values), because every value is looked up in a hash table to find its index.
-* **`i64` and `f64` only.** Floating-point data saves memory only when it has few distinct values or one value everywhere; decimal data such as prices is stored at 8 bytes per value for now.
+* **`i64` and `f64` only.**
+* **A single NaN, infinity or `-0.0` stores all of a vector's `f64` values as bit patterns,** which usually means 8 bytes per value.
 * **Requires `std`** (`no_std` support is planned).
 
 ## 📜 License

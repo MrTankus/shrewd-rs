@@ -22,6 +22,17 @@ pub enum DecodeError {
     /// A dictionary index held this number, which is outside the dictionary. The input is
     /// damaged.
     InvalidDictionaryIndex(u64),
+    /// The bytes hold values of type `found`, not the type `expected` that was asked for, for
+    /// example `f64` bytes read with `Shrewd::<i64>::from_bytes`.
+    WrongValueType {
+        /// The value type that was asked for.
+        expected: &'static str,
+        /// The value type the bytes hold.
+        found: &'static str,
+    },
+    /// The byte that says how `f64` values were turned into integers held this number, which
+    /// this release does not know.
+    InvalidFloatScale(u8),
 }
 
 impl fmt::Display for DecodeError {
@@ -36,6 +47,10 @@ impl fmt::Display for DecodeError {
             Self::InvalidDictionaryIndex(index) => {
                 write!(f, "dictionary index {index} is out of range")
             }
+            Self::WrongValueType { expected, found } => {
+                write!(f, "the bytes hold {found} values, not {expected}")
+            }
+            Self::InvalidFloatScale(scale) => write!(f, "unknown f64 scale {scale}"),
         }
     }
 }

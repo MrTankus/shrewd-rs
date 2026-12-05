@@ -2,6 +2,8 @@
 
 `shrewd` stores a `Vec<i64>` in up to 8× less memory (in a fixed 56 bytes when every value is the same) and still lets you read any element by index. It looks at your data, picks the most compact of four encodings, and keeps every value at a fixed position, so a lookup reads one known place in memory (plus one table read for data with few distinct values).
 
+It also stores a `Vec<f64>` as `Shrewd<f64>`, bit for bit. Decimal data such as prices or sensor readings takes 1–2 bytes per value instead of 8: see [Floating-Point Values](#-floating-point-values).
+
 The trade-off: each read costs a little more CPU work than reading a `Vec<i64>`, in exchange for much less memory. When the memory saving changes where your data lives (in a faster cache level, or in RAM instead of on disk), `shrewd` is faster than a `Vec<i64>` as well as smaller. When it doesn't, a `Vec<i64>` is faster.
 
 ```rust
@@ -46,7 +48,7 @@ Add `shrewd-rs` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-shrewd-rs = "0.1.0"
+shrewd-rs = "0.2.0"
 ```
 
 Everything is available from the crate root: `Shrewd`, `CompressorType`, `DecodeError`, `Iter` and `DEFAULT_BLOCK_SIZE`.
@@ -169,11 +171,12 @@ fn round_trip() -> Result<(), DecodeError> {
     let packed = Shrewd::pack(vec![10, 20, 30]);
     let bytes: Vec<u8> = packed.to_bytes();
 
-    let restored = Shrewd::from_bytes(&bytes)?;
+    // The bytes can't tell the compiler the value type, so name it (`Shrewd` means `Shrewd<i64>`).
+    let restored: Shrewd = Shrewd::from_bytes(&bytes)?;
     assert_eq!(restored.iter().collect::<Vec<_>>(), vec![10, 20, 30]);
 
     // Truncated or malformed input is reported, not panicked on.
-    assert_eq!(Shrewd::from_bytes(&bytes[..3]).err(), Some(DecodeError::UnexpectedEOF));
+    assert_eq!(Shrewd::<i64>::from_bytes(&bytes[..3]).err(), Some(DecodeError::UnexpectedEOF));
     Ok(())
 }
 ```
@@ -196,6 +199,40 @@ fn round_trip() -> Result<(), DecodeError> {
 
 ---
 
+## 🔢 Floating-Point Values
+
+`Shrewd<f64>` works like `Shrewd<i64>`, with the same methods. `pack` turns the values into integers and stores them with the same four encodings:
+
+* **Decimals.** When every value is a decimal with at most 18 places, each one is stored as its digits: 19.99 becomes 1999 with 2 places, and is read back as 1999 / 100.
+* **Bit patterns** otherwise: each value is stored as its 64 bits.
+
+```rust
+use shrewd_rs::{CompressorType, Shrewd};
+
+// Prices from 0.01 to 299.99 are 1 to 29,999 hundredths: 2 bytes each instead of 8.
+let prices: Vec<f64> = (1..=29_999).map(|cents| cents as f64 / 100.0).collect();
+let packed = Shrewd::pack(prices);
+assert_eq!(packed.compressor_type(), CompressorType::Size);
+assert_eq!(packed.get(1_998), Some(19.99));
+assert!(packed.memory_size() < 2 * 29_999 + 100);
+```
+
+| Floating-point data | Stored as | Bytes per value (`Vec<f64>`: 8) |
+| :--- | :--- | :--- |
+| Prices from 0.01 to 299.99 | 2 decimal places, `Size` | 2 |
+| Temperatures in a 25° band, in tenths | 1 decimal place, `Offset` | 1 |
+| One value everywhere (a default, all `NaN`) | `Constant` | 0 (a fixed 64 bytes in all) |
+| Few distinct values (rates, thresholds, categories) | decimals or bits, `Dictionary` (or `Offset` for decimals in a narrow band) | 1–4 |
+| Anything else (computed values, measurements with full precision) | bit patterns at full width | 8, the same as a `Vec<f64>` |
+
+* **Every value comes back exactly,** bit for bit. A value is only stored as a decimal if reading it back gives exactly its bits; `pack` checks every value. `-0.0` stays `-0.0`, and NaNs keep their sign and payload.
+* **One value without a decimal form stores the whole vector as bit patterns.** NaN, an infinity, `-0.0`, or a value such as 1/3 has no decimal form. If your data marks missing values with NaN, the decimal saving is lost: the values then take 8 bytes each, unless they have few enough distinct values for a dictionary.
+* **Reading a decimal costs one division** per value, on top of the integer read.
+* **No extra memory while packing.** The values are turned into integers inside the input's own buffer. A `Shrewd<f64>` itself takes 64 bytes, 8 more than a `Shrewd<i64>`.
+* **Bytes know their type.** `to_bytes` marks `f64` data, and reading it as `Shrewd<i64>` (or `i64` bytes as `Shrewd<f64>`) returns `DecodeError::WrongValueType` instead of wrong values.
+
+---
+
 ## 🛠 How It Works
 
 `Shrewd::pack` makes one pass over the input to find the minimum and the maximum. If they are equal, every value is the same, and it picks `Constant` straight away. Otherwise the minimum and maximum alone decide between `Size` and `Offset`. Only when a dictionary could still be smaller does it go on to count the distinct values: exactly, stopping as soon as there are too many. When the range needs more than 2 bytes, it first estimates the count (using HyperLogLog), so data with many distinct values never builds a large table. It then picks the encoding that uses the least memory, with one exception: `Dictionary` is only used when fewer than half of the values are distinct, because reading through its table is slower.
@@ -213,7 +250,7 @@ The encodings:
 
 **Guarantees:**
 
-* **Every `i64` value round-trips exactly,** from `i64::MIN` to `i64::MAX`.
+* **Every value round-trips exactly:** every `i64` from `i64::MIN` to `i64::MAX`, and every `f64` bit for bit.
 * **No hidden copies.** Peak memory while packing is the input plus the output. When the range needs 2 bytes or more, `pack` also builds a temporary lookup table of 8–16 bytes per distinct value (at least 4 KiB); with a 2-byte range it stops at 257 values. When the range needs more than 2 bytes, it also uses a 4 KiB estimator, and builds the table only if the estimate allows a dictionary. `memory_size()` reports the exact footprint, and the benchmark suite checks it against an allocator counter.
 * **No vtable on the read path.** `Shrewd` wraps a private `enum` instead of a `Box<dyn Trait>`.
 * **No `unsafe` code and no dependencies.** Third-party crates are used only for tests and benchmarks.
@@ -294,7 +331,8 @@ A chunk of 4,096 values in a range of 251 takes 4.05 KiB in `shrewd` and 32.02 K
 ## ⚠️ Limitations
 
 * **Packing Dictionary data is the slowest path** (4–40× slower than `Size` or `Offset`, and slower with more distinct values), because every value is looked up in a hash table to find its index.
-* **`i64` only.**
+* **`i64` and `f64` only.**
+* **A single NaN, infinity or `-0.0` stores all of a vector's `f64` values as bit patterns,** which usually means 8 bytes per value.
 * **Requires `std`** (`no_std` support is planned).
 
 ## 📜 License

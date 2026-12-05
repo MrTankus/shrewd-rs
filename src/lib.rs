@@ -1,4 +1,5 @@
-//! `shrewd-rs` stores a `Vec<i64>` in a smaller form that you can still read by index.
+//! `shrewd-rs` stores a `Vec<i64>` or a `Vec<f64>` in a smaller form that you can still read
+//! by index.
 //!
 //! Call [`Shrewd::pack`] with your values. It measures the data and picks the smallest of four
 //! encodings:
@@ -15,6 +16,10 @@
 //!
 //! Every element keeps a fixed position, so reading one element by index takes the same time
 //! no matter where it is.
+//!
+//! `f64` values are turned into integers and packed by the same encodings: their decimal digits
+//! when every value is a short decimal, such as a price (19.99 is stored as 1999 with 2 places),
+//! and their bit patterns otherwise. Either way every value comes back with exactly its bits.
 //!
 //! ```
 //! use shrewd_rs::Shrewd;
@@ -34,4 +39,4 @@ mod shrewd;
 
 pub use shrewd::errors::DecodeError;
 pub use shrewd::iter::{DEFAULT_BLOCK_SIZE, Iter};
-pub use shrewd::{CompressorType, Shrewd};
+pub use shrewd::{CompressorType, Element, Shrewd};

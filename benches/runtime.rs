@@ -3,8 +3,9 @@ mod common;
 use std::fmt;
 
 use common::{
-    Constant, Dataset, Dictionary, LENS, ManyDistinct, Offset, Packed, RANDOM_READS, READ_LENS,
-    Rng, Size, Subject, chase, reduce,
+    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64Price, F64PriceWithNan,
+    F64Random, F64Temperature, LENS, ManyDistinct, Offset, Packed, RANDOM_READS, READ_LENS, Rng,
+    Size, Subject, Value, chase, reduce,
 };
 use divan::counter::{BytesCount, ItemsCount};
 use divan::{AllocProfiler, Bencher, black_box};
@@ -21,7 +22,13 @@ fn main() {
 // Encoding and serialization (Shrewd only: a Vec<i64> has nothing equivalent to measure)
 // ---------------------------------------------------------------------------------------------
 
-#[divan::bench(types = [Size, Offset, Dictionary, ManyDistinct, Constant], args = LENS)]
+#[divan::bench(
+    types = [
+        Size, Offset, Dictionary, ManyDistinct, Constant,
+        F64Price, F64Temperature, F64Dictionary, F64Constant, F64Random, F64PriceWithNan,
+    ],
+    args = LENS
+)]
 fn pack<D: Dataset>(bencher: Bencher, len: usize) {
     let data = D::generate(len);
     common::packed::<D>(len);
@@ -31,7 +38,13 @@ fn pack<D: Dataset>(bencher: Bencher, len: usize) {
         .bench_values(Shrewd::pack);
 }
 
-#[divan::bench(types = [Size, Offset, Dictionary, Constant], args = READ_LENS)]
+#[divan::bench(
+    types = [
+        Size, Offset, Dictionary, Constant,
+        F64Price, F64Temperature, F64Dictionary, F64Constant, F64Random,
+    ],
+    args = READ_LENS
+)]
 fn to_bytes<D: Dataset>(bencher: Bencher, len: usize) {
     let packed = common::packed::<D>(len);
     bencher
@@ -39,12 +52,18 @@ fn to_bytes<D: Dataset>(bencher: Bencher, len: usize) {
         .bench(|| black_box(&packed).to_bytes());
 }
 
-#[divan::bench(types = [Size, Offset, Dictionary, Constant], args = READ_LENS)]
+#[divan::bench(
+    types = [
+        Size, Offset, Dictionary, Constant,
+        F64Price, F64Temperature, F64Dictionary, F64Constant, F64Random,
+    ],
+    args = READ_LENS
+)]
 fn from_bytes<D: Dataset>(bencher: Bencher, len: usize) {
     let bytes = common::packed::<D>(len).to_bytes();
     bencher
         .counter(BytesCount::new(bytes.len()))
-        .bench(|| Shrewd::from_bytes(black_box(&bytes)).unwrap());
+        .bench(|| Shrewd::<D::Value>::from_bytes(black_box(&bytes)).unwrap());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -120,8 +139,8 @@ macro_rules! comparisons {
                 let mut rng = Rng::new(0x1D1CE5);
                 bencher.counter(ItemsCount::new(RANDOM_READS)).bench_local(|| {
                     let subject = black_box(&subject);
-                    (0..RANDOM_READS).fold(0i64, |sum, _| {
-                        sum.wrapping_add(subject.get(reduce(rng.next_u64(), len)).unwrap())
+                    (0..RANDOM_READS).fold(S::Value::default(), |sum, _| {
+                        sum.add(subject.get(reduce(rng.next_u64(), len)).unwrap())
                     })
                 });
             }
@@ -132,11 +151,11 @@ macro_rules! comparisons {
                 let subject = $setup::<S>(arg);
                 let len = subject.len();
                 let mut state = 0x1D1CE5u64;
-                let mut value = 0i64;
+                let mut value = S::Value::default();
                 bencher.counter(ItemsCount::new(RANDOM_READS)).bench_local(|| {
                     let subject = black_box(&subject);
                     for _ in 0..RANDOM_READS {
-                        value = subject.get(chase(&mut state, value, len)).unwrap();
+                        value = subject.get(chase(&mut state, value.mix(), len)).unwrap();
                     }
                     value
                 });
@@ -148,7 +167,7 @@ macro_rules! comparisons {
                 let subject = $setup::<S>(arg);
                 bencher.counter(ItemsCount::new(subject.len())).bench(|| {
                     let subject = black_box(&subject);
-                    (0..subject.len()).fold(0i64, |sum, index| sum.wrapping_add(subject.get(index).unwrap()))
+                    (0..subject.len()).fold(S::Value::default(), |sum, index| sum.add(subject.get(index).unwrap()))
                 });
             }
 
@@ -177,7 +196,7 @@ macro_rules! comparisons {
             #[divan::bench(types = [$($types),+], args = $args)]
             fn copy_chunks<S: Subject>(bencher: Bencher, arg: $arg) {
                 let subject = $setup::<S>(arg);
-                let mut chunk = [0i64; 1024];
+                let mut chunk = [S::Value::default(); 1024];
                 bencher.counter(ItemsCount::new(subject.len())).bench_local(|| {
                     let subject = black_box(&subject);
                     let mut start = 0;
@@ -192,7 +211,7 @@ macro_rules! comparisons {
                 });
             }
 
-            /// All values into a new `Vec<i64>` with `collect`.
+            /// All values into a new `Vec` with `collect`.
             #[divan::bench(types = [$($types),+], args = $args)]
             fn collect<S: Subject>(bencher: Bencher, arg: $arg) {
                 let subject = $setup::<S>(arg);
@@ -220,6 +239,34 @@ comparisons!(
 comparisons!(
     equal_memory,
     [Vec<i64>, Packed<Size>, Packed<Offset>, Packed<Dictionary>],
+    Budget,
+    BUDGETS,
+    by_memory
+);
+
+comparisons!(
+    f64_equal_elements,
+    [
+        Vec<f64>,
+        Packed<F64Price>,
+        Packed<F64Temperature>,
+        Packed<F64Dictionary>,
+        Packed<F64Constant>,
+        Packed<F64Random>,
+    ],
+    usize,
+    READ_LENS,
+    by_elements
+);
+comparisons!(
+    f64_equal_memory,
+    [
+        Vec<f64>,
+        Packed<F64Price>,
+        Packed<F64Temperature>,
+        Packed<F64Dictionary>,
+        Packed<F64Random>,
+    ],
     Budget,
     BUDGETS,
     by_memory

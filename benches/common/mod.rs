@@ -295,8 +295,37 @@ impl Dataset for F64PriceWithNan {
     fn value(rng: &mut Rng) -> f64 {
         match rng.below(1_000) {
             0 => f64::NAN,
-            _ => (rng.below(9_999_999) + 1) as f64 / 100.0,
+            _ => wide_price(rng),
         }
+    }
+}
+
+/// A price from 0.01 to 99,999.99.
+fn wide_price(rng: &mut Rng) -> f64 {
+    (rng.below(9_999_999) + 1) as f64 / 100.0
+}
+
+/// Prices from 0.01 to 99,999.99 with a single NaN, as the last value: `pack` checks every value
+/// as a decimal before falling back to bit patterns, its slowest path.
+pub struct F64LateNan;
+
+impl Dataset for F64LateNan {
+    type Value = f64;
+    const STRATEGY: &'static str = "Size";
+    const LABEL: &'static str = "F64LateNaN";
+    const PACKED_BYTES_PER_ELEMENT: usize = 8;
+
+    fn value(rng: &mut Rng) -> f64 {
+        wide_price(rng)
+    }
+
+    fn generate(len: usize) -> Vec<f64> {
+        let mut rng = Rng::new(0x5EED ^ len as u64);
+        let mut values: Vec<f64> = (0..len).map(|_| Self::value(&mut rng)).collect();
+        if let Some(last) = values.last_mut() {
+            *last = f64::NAN;
+        }
+        values
     }
 }
 

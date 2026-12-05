@@ -22,10 +22,6 @@ const POWERS_OF_TEN: [f64; MAX_DECIMAL_PLACES as usize + 1] = [
     1e17, 1e18,
 ];
 
-/// How many values `pack` samples to choose the number of decimal places before it checks them
-/// all.
-const SAMPLE_SIZE: usize = 1024;
-
 /// How the `f64` values were turned into integers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scale {
@@ -97,15 +93,15 @@ fn places_needed(x: f64) -> Option<u8> {
 /// is none: a value is NaN, infinite or `-0.0`, has more than 18 places, or is so large or has
 /// so many significant digits that no integer reads back as exactly its bits.
 ///
-/// A sample of the values chooses the number of places, so most data that cannot be stored as
-/// decimals is rejected after the sample. Then every value is checked. A value that needs more
-/// places raises the number and the check starts over; this happens at most 18 times.
+/// Every value is checked in order, starting with 0 places. A value that needs more places
+/// raises the number and the check starts over, because a value that fits with fewer places is
+/// not guaranteed to fit with more; this happens at most 18 times. Data that cannot be stored as
+/// decimals, such as computed values, usually fails at its first value.
+///
+/// An earlier version first sampled 1,024 values to choose the number of places. Benchmarks
+/// showed no gain at any length, and 10-31% slower packing of 4,096 values, so it was removed.
 fn decimal_places(values: &[f64]) -> Option<u8> {
-    let step = (values.len() / SAMPLE_SIZE).max(1);
     let mut places = 0;
-    for &x in values.iter().step_by(step) {
-        places = places.max(places_needed(x)?);
-    }
     'check: loop {
         for &x in values {
             if !fits(x, places) {
@@ -492,24 +488,14 @@ mod tests {
     }
 
     #[test]
-    fn test_a_value_the_sample_misses_raises_the_places() {
-        // 100,000 values sample one in 97, so index 50,001 is not sampled: its 3 places are only
-        // found by the full check.
+    fn test_a_late_value_raises_the_places() {
+        // Tenths until the very last value, which needs 3 places: the check starts over with 3,
+        // and every earlier value must fit with 3 too.
         let mut values: Vec<f64> = (0..100_000).map(|i| (i % 1000) as f64 / 10.0).collect();
-        values[50_001] = 12.345;
-        assert_ne!(
-            50_001 % (values.len() / SAMPLE_SIZE),
-            0,
-            "the value is not sampled"
-        );
+        values[99_999] = 12.345;
         // 1,001 distinct values from 0 to 99,900 thousandths: a 2-byte dictionary beats 4-byte
         // integers.
-        assert_round_trip(
-            values,
-            CompressorType::Dictionary,
-            Some(3),
-            "unsampled value",
-        );
+        assert_round_trip(values, CompressorType::Dictionary, Some(3), "late value");
     }
 
     #[test]

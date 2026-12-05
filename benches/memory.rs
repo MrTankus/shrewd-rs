@@ -5,8 +5,8 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{
-    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64Price, F64PriceWithNan,
-    F64Random, F64Temperature, LENS, ManyDistinct, Offset, Size,
+    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64LateNan, F64Price,
+    F64PriceWithNan, F64Random, F64Temperature, LENS, ManyDistinct, Offset, Size,
 };
 use shrewd_rs::Shrewd;
 
@@ -304,6 +304,7 @@ fn main() {
         report::<F64Constant>(len);
         report::<F64Random>(len);
         report::<F64PriceWithNan>(len);
+        report::<F64LateNan>(len);
     }
     compare_with_vec();
 }

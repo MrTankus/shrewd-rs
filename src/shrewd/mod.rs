@@ -181,6 +181,24 @@ pub trait Compressor: Sized {
 /// let zeros = Shrewd::pack(vec![-0.0f64; 10]);
 /// assert!(zeros.get(0).unwrap().is_sign_negative());
 /// ```
+///
+/// How the data is stored is private: a `Shrewd` can only be made by [`pack`](Shrewd::pack),
+/// [`from_bytes`](Shrewd::from_bytes), `From<Vec<T>>` or `collect`, and only read through its
+/// methods.
+///
+/// ```compile_fail,E0616
+/// use shrewd_rs::Shrewd;
+///
+/// let packed = Shrewd::pack(vec![1.5f64, 2.5]);
+/// let stored = &packed.0; // error: the field is private
+/// ```
+///
+/// ```compile_fail,E0423
+/// use shrewd_rs::Shrewd;
+///
+/// // `unimplemented!()` fits any type, so the only error is the private constructor.
+/// let made: Shrewd<i64> = Shrewd(unimplemented!()); // error: can't be built directly
+/// ```
 #[derive(Debug)]
 pub struct Shrewd<T: Element = i64>(T::Repr);
 

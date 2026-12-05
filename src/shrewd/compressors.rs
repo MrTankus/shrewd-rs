@@ -26,10 +26,29 @@ fn write_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&(len as u64).to_le_bytes());
 }
 
-fn read_header(reader: &mut Reader) -> Result<CompressorType, DecodeError> {
+/// The encoding byte that marks `f64` values. It is followed by the scale byte, then the
+/// encoding byte and contents of the integers the values were turned into. It is not a
+/// [`CompressorType`], so readers older than `f64` support reject it as an unknown encoding.
+pub(crate) const F64_TAG: u8 = 5;
+
+/// Scale byte for `f64` values stored as their bit patterns.
+pub(crate) const SCALE_BITS: u8 = 0xFF;
+
+fn read_version(reader: &mut Reader) -> Result<(), DecodeError> {
     match reader.read_u8()? {
-        FORMAT_VERSION => CompressorType::from_tag(reader.read_u8()?),
+        FORMAT_VERSION => Ok(()),
         other => Err(DecodeError::UnsupportedVersion(other)),
+    }
+}
+
+fn read_header(reader: &mut Reader) -> Result<CompressorType, DecodeError> {
+    read_version(reader)?;
+    match reader.read_u8()? {
+        F64_TAG => Err(DecodeError::WrongValueType {
+            expected: "i64",
+            found: "f64",
+        }),
+        tag => CompressorType::from_tag(tag),
     }
 }
 
@@ -37,6 +56,93 @@ fn expect_header(reader: &mut Reader, expected: CompressorType) -> Result<(), De
     match read_header(reader)? as u8 {
         tag if tag == expected as u8 => Ok(()),
         other => Err(DecodeError::InvalidCompressorType(other)),
+    }
+}
+
+/// What each of the four encodings provides besides [`Compressor`]: its contents in the byte
+/// format without the header, so the header is written in one place, and a decode loop that
+/// turns each value into the caller's type as it writes it.
+pub(crate) trait Encoding: Sized {
+    const TYPE: CompressorType;
+
+    /// The number of bytes `write_contents` writes.
+    fn contents_len(&self) -> usize;
+    fn write_contents(&self, out: &mut Vec<u8>);
+    fn read_contents(reader: &mut Reader<'_>) -> Result<Self, DecodeError>;
+
+    /// Decodes like [`Compressor::decode_into`], passing every value through `f`. For `i64`,
+    /// `f` is the identity and compiles to the plain loop.
+    fn decode_map_into<T: Copy>(&self, start: usize, out: &mut [T], f: impl Fn(i64) -> T) -> usize;
+}
+
+/// The bytes of one encoding on its own: the header, then its contents.
+fn encode_alone<E: Encoding>(encoding: &E) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_SIZE + encoding.contents_len());
+    write_header(&mut out, E::TYPE);
+    encoding.write_contents(&mut out);
+    out
+}
+
+fn decode_alone<E: Encoding>(data: &[u8]) -> Result<E, DecodeError> {
+    let mut reader = Reader::new(data);
+    expect_header(&mut reader, E::TYPE)?;
+    E::read_contents(&mut reader)
+}
+
+impl Inner {
+    /// The number of bytes `write_tagged` writes.
+    pub(crate) fn tagged_len(&self) -> usize {
+        size_of::<u8>()
+            + match self {
+                Inner::Size(c) => c.contents_len(),
+                Inner::Offset(c) => c.contents_len(),
+                Inner::Dictionary(c) => c.contents_len(),
+                Inner::Constant(c) => c.contents_len(),
+            }
+    }
+
+    /// Writes the encoding byte, then the encoding's contents.
+    pub(crate) fn write_tagged(&self, out: &mut Vec<u8>) {
+        out.push(self.compressor_type() as u8);
+        match self {
+            Inner::Size(c) => c.write_contents(out),
+            Inner::Offset(c) => c.write_contents(out),
+            Inner::Dictionary(c) => c.write_contents(out),
+            Inner::Constant(c) => c.write_contents(out),
+        }
+    }
+
+    /// Reads the contents of an encoding of type `compressor_type`.
+    pub(crate) fn read_contents(
+        compressor_type: CompressorType,
+        reader: &mut Reader<'_>,
+    ) -> Result<Self, DecodeError> {
+        match compressor_type {
+            CompressorType::Size => SizeCompressor::read_contents(reader).map(Inner::Size),
+            CompressorType::Offset => OffsetCompressor::read_contents(reader).map(Inner::Offset),
+            CompressorType::Dictionary => {
+                DictionaryCompressor::read_contents(reader).map(Inner::Dictionary)
+            }
+            CompressorType::Constant => {
+                ConstantCompressor::read_contents(reader).map(Inner::Constant)
+            }
+        }
+    }
+
+    /// Decodes like `decode_into`, passing every value through `f`.
+    #[inline]
+    pub(crate) fn decode_map_into<T: Copy>(
+        &self,
+        start: usize,
+        out: &mut [T],
+        f: impl Fn(i64) -> T,
+    ) -> usize {
+        match self {
+            Inner::Size(c) => c.decode_map_into(start, out, f),
+            Inner::Offset(c) => c.decode_map_into(start, out, f),
+            Inner::Dictionary(c) => c.decode_map_into(start, out, f),
+            Inner::Constant(c) => c.decode_map_into(start, out, f),
+        }
     }
 }
 
@@ -130,32 +236,20 @@ impl Compressor for Inner {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        match self {
-            Inner::Size(c) => c.to_bytes(),
-            Inner::Offset(c) => c.to_bytes(),
-            Inner::Dictionary(c) => c.to_bytes(),
-            Inner::Constant(c) => c.to_bytes(),
-        }
+        let mut out = Vec::with_capacity(size_of::<u8>() + self.tagged_len());
+        out.push(FORMAT_VERSION);
+        self.write_tagged(&mut out);
+        out
     }
 
     fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
-        match read_header(&mut Reader::new(data))? {
-            CompressorType::Size => SizeCompressor::from_bytes(data).map(Inner::Size),
-            CompressorType::Offset => OffsetCompressor::from_bytes(data).map(Inner::Offset),
-            CompressorType::Dictionary => {
-                DictionaryCompressor::from_bytes(data).map(Inner::Dictionary)
-            }
-            CompressorType::Constant => ConstantCompressor::from_bytes(data).map(Inner::Constant),
-        }
+        let mut reader = Reader::new(data);
+        let compressor_type = read_header(&mut reader)?;
+        Self::read_contents(compressor_type, &mut reader)
     }
 
     fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
-        match self {
-            Inner::Size(c) => c.decode_into(start, out),
-            Inner::Offset(c) => c.decode_into(start, out),
-            Inner::Dictionary(c) => c.decode_into(start, out),
-            Inner::Constant(c) => c.decode_into(start, out),
-        }
+        self.decode_map_into(start, out, |n| n)
     }
 }
 
@@ -252,25 +346,40 @@ impl Compressor for SizeCompressor {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes =
-            Vec::with_capacity(HEADER_SIZE + size_of::<u8>() + LEN_SIZE + self.data.len());
-        write_header(&mut bytes, CompressorType::Size);
-        bytes.push(self.data_size as u8);
-        write_len(&mut bytes, self.len());
-        bytes.extend_from_slice(&self.data);
-        bytes
+        encode_alone(self)
     }
 
     fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader::new(data);
-        expect_header(&mut reader, CompressorType::Size)?;
+        decode_alone(data)
+    }
+
+    fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
+        self.decode_map_into(start, out, |n| n)
+    }
+}
+
+impl Encoding for SizeCompressor {
+    const TYPE: CompressorType = CompressorType::Size;
+
+    fn contents_len(&self) -> usize {
+        size_of::<u8>() + LEN_SIZE + self.data.len()
+    }
+
+    fn write_contents(&self, out: &mut Vec<u8>) {
+        out.push(self.data_size as u8);
+        write_len(out, self.len());
+        out.extend_from_slice(&self.data);
+    }
+
+    fn read_contents(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let data_size: DataSize = reader.read_u8()?.try_into()?;
         let length = reader.read_len()?;
         let data = reader.read_packed(length, data_size as usize)?.to_vec();
         Ok(Self { data_size, data })
     }
 
-    fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
+    #[inline]
+    fn decode_map_into<T: Copy>(&self, start: usize, out: &mut [T], f: impl Fn(i64) -> T) -> usize {
         let n = out.len().min(self.len().saturating_sub(start));
         if n == 0 {
             return 0;
@@ -280,28 +389,28 @@ impl Compressor for SizeCompressor {
         match self.data_size {
             DataSize::I8 => {
                 for (o, val) in out[..n].iter_mut().zip(bytes) {
-                    *o = *val as i8 as i64;
+                    *o = f(*val as i8 as i64);
                 }
                 bytes.len()
             }
             DataSize::I16 => {
                 let (src, _) = bytes.as_chunks::<2>();
                 for (o, val) in out[..n].iter_mut().zip(src) {
-                    *o = i16::from_le_bytes(*val) as i64;
+                    *o = f(i16::from_le_bytes(*val) as i64);
                 }
                 src.len()
             }
             DataSize::I32 => {
                 let (src, _) = bytes.as_chunks::<4>();
                 for (o, val) in out[..n].iter_mut().zip(src) {
-                    *o = i32::from_le_bytes(*val) as i64;
+                    *o = f(i32::from_le_bytes(*val) as i64);
                 }
                 src.len()
             }
             DataSize::I64 => {
                 let (src, _) = bytes.as_chunks::<8>();
                 for (o, val) in out[..n].iter_mut().zip(src) {
-                    *o = i64::from_le_bytes(*val);
+                    *o = f(i64::from_le_bytes(*val));
                 }
                 src.len()
             }
@@ -377,20 +486,33 @@ impl Compressor for OffsetCompressor {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            HEADER_SIZE + size_of::<u8>() + LEN_SIZE + DataSize::I64 as usize + self.data.len(),
-        );
-        write_header(&mut out, CompressorType::Offset);
-        out.push(self.data_size as u8);
-        write_len(&mut out, self.len());
-        out.extend_from_slice(&self.center.to_le_bytes());
-        out.extend_from_slice(&self.data);
-        out
+        encode_alone(self)
     }
 
     fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader::new(data);
-        expect_header(&mut reader, CompressorType::Offset)?;
+        decode_alone(data)
+    }
+
+    fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
+        self.decode_map_into(start, out, |n| n)
+    }
+}
+
+impl Encoding for OffsetCompressor {
+    const TYPE: CompressorType = CompressorType::Offset;
+
+    fn contents_len(&self) -> usize {
+        size_of::<u8>() + LEN_SIZE + DataSize::I64 as usize + self.data.len()
+    }
+
+    fn write_contents(&self, out: &mut Vec<u8>) {
+        out.push(self.data_size as u8);
+        write_len(out, self.len());
+        out.extend_from_slice(&self.center.to_le_bytes());
+        out.extend_from_slice(&self.data);
+    }
+
+    fn read_contents(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let data_size: DataSize = reader.read_u8()?.try_into()?;
         let length = reader.read_len()?;
         let center = reader.read_i64()?;
@@ -402,7 +524,8 @@ impl Compressor for OffsetCompressor {
         })
     }
 
-    fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
+    #[inline]
+    fn decode_map_into<T: Copy>(&self, start: usize, out: &mut [T], f: impl Fn(i64) -> T) -> usize {
         let n = out.len().min(self.len().saturating_sub(start));
         if n == 0 {
             return 0;
@@ -412,25 +535,25 @@ impl Compressor for OffsetCompressor {
         match self.data_size {
             DataSize::I8 => {
                 for (o, val) in out[..n].iter_mut().zip(bytes) {
-                    *o = (*val as i8 as i64).wrapping_add(self.center);
+                    *o = f((*val as i8 as i64).wrapping_add(self.center));
                 }
             }
             DataSize::I16 => {
                 let (src, _) = bytes.as_chunks::<2>();
                 for (o, val) in out[..n].iter_mut().zip(src) {
-                    *o = (i16::from_le_bytes(*val) as i64).wrapping_add(self.center);
+                    *o = f((i16::from_le_bytes(*val) as i64).wrapping_add(self.center));
                 }
             }
             DataSize::I32 => {
                 let (src, _) = bytes.as_chunks::<4>();
                 for (o, val) in out[..n].iter_mut().zip(src) {
-                    *o = (i32::from_le_bytes(*val) as i64).wrapping_add(self.center);
+                    *o = f((i32::from_le_bytes(*val) as i64).wrapping_add(self.center));
                 }
             }
             DataSize::I64 => {
                 let (src, _) = bytes.as_chunks::<8>();
                 for (o, val) in out[..n].iter_mut().zip(src) {
-                    *o = i64::from_le_bytes(*val).wrapping_add(self.center);
+                    *o = f(i64::from_le_bytes(*val).wrapping_add(self.center));
                 }
             }
         }
@@ -628,28 +751,40 @@ impl Compressor for DictionaryCompressor {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(
-            HEADER_SIZE
-                + size_of::<u8>()
-                + LEN_SIZE
-                + (self.unique_values.len() * DataSize::I64 as usize)
-                + LEN_SIZE
-                + self.data.len(),
-        );
-        write_header(&mut bytes, CompressorType::Dictionary);
-        bytes.push(self.index_size as u8);
-        write_len(&mut bytes, self.unique_values.len());
-        for &unique_value in &self.unique_values {
-            bytes.extend_from_slice(&unique_value.to_le_bytes());
-        }
-        write_len(&mut bytes, self.len());
-        bytes.extend_from_slice(&self.data);
-        bytes
+        encode_alone(self)
     }
 
     fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader::new(data);
-        expect_header(&mut reader, CompressorType::Dictionary)?;
+        decode_alone(data)
+    }
+
+    fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
+        self.decode_map_into(start, out, |n| n)
+    }
+}
+
+impl Encoding for DictionaryCompressor {
+    const TYPE: CompressorType = CompressorType::Dictionary;
+
+    fn contents_len(&self) -> usize {
+        size_of::<u8>()
+            + LEN_SIZE
+            + (self.unique_values.len() * DataSize::I64 as usize)
+            + LEN_SIZE
+            + self.data.len()
+    }
+
+    fn write_contents(&self, out: &mut Vec<u8>) {
+        out.push(self.index_size as u8);
+        write_len(out, self.unique_values.len());
+        for &unique_value in &self.unique_values {
+            out.extend_from_slice(&unique_value.to_le_bytes());
+        }
+        write_len(out, self.len());
+        out.extend_from_slice(&self.data);
+    }
+
+    fn read_contents(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let index_size: IndexSize = reader.read_u8()?.try_into()?;
         let unique_values_length = reader.read_len()?;
         let unique_values: Vec<i64> = reader
@@ -676,7 +811,8 @@ impl Compressor for DictionaryCompressor {
         })
     }
 
-    fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
+    #[inline]
+    fn decode_map_into<T: Copy>(&self, start: usize, out: &mut [T], f: impl Fn(i64) -> T) -> usize {
         let n = out.len().min(self.len().saturating_sub(start));
         if n == 0 {
             return 0;
@@ -687,25 +823,25 @@ impl Compressor for DictionaryCompressor {
         match self.index_size {
             IndexSize::U8 => {
                 for (o, val) in out[..n].iter_mut().zip(bytes) {
-                    *o = unique_values[*val as usize];
+                    *o = f(unique_values[*val as usize]);
                 }
             }
             IndexSize::U16 => {
                 let (src, _) = bytes.as_chunks::<2>();
                 for (o, val) in out[..n].iter_mut().zip(src) {
-                    *o = unique_values[u16::from_le_bytes(*val) as usize];
+                    *o = f(unique_values[u16::from_le_bytes(*val) as usize]);
                 }
             }
             IndexSize::U32 => {
                 let (src, _) = bytes.as_chunks::<4>();
                 for (o, val) in out[..n].iter_mut().zip(src) {
-                    *o = unique_values[u32::from_le_bytes(*val) as usize];
+                    *o = f(unique_values[u32::from_le_bytes(*val) as usize]);
                 }
             }
             IndexSize::U64 => {
                 let (src, _) = bytes.as_chunks::<8>();
                 for (o, val) in out[..n].iter_mut().zip(src) {
-                    *o = unique_values[u64::from_le_bytes(*val) as usize];
+                    *o = f(unique_values[u64::from_le_bytes(*val) as usize]);
                 }
             }
         }
@@ -748,24 +884,40 @@ impl Compressor for ConstantCompressor {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(HEADER_SIZE + LEN_SIZE + size_of::<i64>());
-        write_header(&mut bytes, CompressorType::Constant);
-        write_len(&mut bytes, self.length);
-        bytes.extend_from_slice(self.data.to_le_bytes().as_slice());
-        bytes
+        encode_alone(self)
     }
 
     fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader::new(data);
-        expect_header(&mut reader, CompressorType::Constant)?;
+        decode_alone(data)
+    }
+
+    fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
+        self.decode_map_into(start, out, |n| n)
+    }
+}
+
+impl Encoding for ConstantCompressor {
+    const TYPE: CompressorType = CompressorType::Constant;
+
+    fn contents_len(&self) -> usize {
+        LEN_SIZE + size_of::<i64>()
+    }
+
+    fn write_contents(&self, out: &mut Vec<u8>) {
+        write_len(out, self.length);
+        out.extend_from_slice(&self.data.to_le_bytes());
+    }
+
+    fn read_contents(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let length = reader.read_len()?;
         let data = reader.read_i64()?;
         Ok(Self { data, length })
     }
 
-    fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
+    #[inline]
+    fn decode_map_into<T: Copy>(&self, start: usize, out: &mut [T], f: impl Fn(i64) -> T) -> usize {
         let n = out.len().min(self.length.saturating_sub(start));
-        out[..n].fill(self.data);
+        out[..n].fill(f(self.data));
         n
     }
 }

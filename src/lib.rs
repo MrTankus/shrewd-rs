@@ -1,4 +1,5 @@
-//! `shrewd-rs` stores a `Vec<i64>` in a smaller form that you can still read by index.
+//! `shrewd-rs` stores a `Vec<i64>` or a `Vec<f64>` in a smaller form that you can still read
+//! by index.
 //!
 //! Call [`Shrewd::pack`] with your values. It measures the data and picks the smallest of four
 //! encodings:
@@ -15,6 +16,10 @@
 //!
 //! Every element keeps a fixed position, so reading one element by index takes the same time
 //! no matter where it is.
+//!
+//! `f64` values are turned into their bit patterns and packed by the same encodings, so they
+//! come back exactly. Floating-point data saves memory when it has few distinct values or one
+//! value everywhere.
 //!
 //! ```
 //! use shrewd_rs::Shrewd;

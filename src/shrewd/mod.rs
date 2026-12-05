@@ -3,6 +3,7 @@
 mod codec;
 mod compressors;
 pub(crate) mod errors;
+mod float;
 pub(crate) mod iter;
 mod lookup;
 mod sizes;
@@ -13,6 +14,9 @@ use errors::DecodeError;
 use sizes::{DataSize, IndexSize};
 
 /// The encoding that [`Shrewd::pack`] chose for the data.
+///
+/// For `f64` values, it is the encoding of the integers the values were turned into: their bit
+/// patterns.
 ///
 /// New encodings may be added in future releases, so a `match` on this type needs a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,6 +47,9 @@ pub enum CompressorType {
 
 impl CompressorType {
     /// Converts the encoding byte of the byte format.
+    ///
+    /// 5 marks `f64` values in the same byte (`compressors::F64_TAG`), so a new encoding must
+    /// never be given the number 5.
     pub(crate) fn from_tag(tag: u8) -> Result<Self, DecodeError> {
         match tag {
             1 => Ok(CompressorType::Size),
@@ -81,11 +88,12 @@ impl fmt::Display for CompressorType {
 
 /// A type of value that a [`Shrewd`] can hold.
 ///
-/// It is implemented for `i64`. It cannot be implemented outside this crate, because each type
-/// needs its own encoders.
+/// It is implemented for `i64` and `f64`. It cannot be implemented outside this crate, because
+/// each type needs its own encoders.
 pub trait Element: sealed::Sealed {}
 
 impl Element for i64 {}
+impl Element for f64 {}
 
 mod sealed {
     use super::{Compressor, Inner};
@@ -93,12 +101,17 @@ mod sealed {
     /// The part of [`Element`](super::Element) that users cannot name or implement: how each
     /// type of value is stored.
     pub trait Sealed: Copy + Default + std::fmt::Debug {
-        /// What a `Shrewd` holding this type stores.
-        type Repr: Compressor<Value = Self> + std::fmt::Debug;
+        /// What a `Shrewd` holding this type stores. `Send + Sync` here lets generic code rely
+        /// on `Shrewd<T>` being shareable between threads, as each concrete `Shrewd` is.
+        type Repr: Compressor<Value = Self> + std::fmt::Debug + Send + Sync;
     }
 
     impl Sealed for i64 {
         type Repr = Inner;
+    }
+
+    impl Sealed for f64 {
+        type Repr = super::float::FloatRepr;
     }
 }
 
@@ -118,11 +131,11 @@ pub trait Compressor: Sized {
     fn decode_into(&self, start: usize, out: &mut [Self::Value]) -> usize;
 }
 
-/// A compressed, read-only vector of `i64` values.
+/// A compressed, read-only vector of `i64` or `f64` values.
 ///
 /// Build one with [`Shrewd::pack`], which picks the encoding that uses the least memory for
 /// your data. Once built, it cannot be changed. To change the values, decode them, change them,
-/// and pack them again.
+/// and pack them again. `Shrewd` on its own means `Shrewd<i64>`.
 ///
 /// ```
 /// use shrewd_rs::{CompressorType, Shrewd};
@@ -135,6 +148,24 @@ pub trait Compressor: Sized {
 /// for value in &packed {
 ///     assert!(value == -5_000_000_000 || value == 7_000_000_000);
 /// }
+/// ```
+///
+/// `f64` values are stored as their bit patterns, so every value comes back exactly, including
+/// `-0.0`, infinities, and NaNs with their payloads. This saves memory when the data has few
+/// distinct values or one value everywhere. Other floating-point data is stored at 8 bytes per
+/// value, like a `Vec<f64>`.
+///
+/// ```
+/// use shrewd_rs::{CompressorType, Shrewd};
+///
+/// let rates: Vec<f64> = [0.05, 0.075, 0.1].repeat(1_000);
+/// let packed = Shrewd::pack(rates);
+/// assert_eq!(packed.compressor_type(), CompressorType::Dictionary);
+/// assert_eq!(packed.get(1), Some(0.075));
+///
+/// // Bit for bit: the sign of zero is kept.
+/// let zeros = Shrewd::pack(vec![-0.0f64; 10]);
+/// assert!(zeros.get(0).unwrap().is_sign_negative());
 /// ```
 #[derive(Debug)]
 pub struct Shrewd<T: Element = i64>(T::Repr);
@@ -254,6 +285,11 @@ impl<T: Element> Shrewd<T> {
     ///
     /// Value and index widths are 1, 2, 4 or 8 bytes.
     ///
+    /// `f64` values start with three bytes: the format version, 5 (which marks `f64` values),
+    /// and 255 (the values are stored as their bit patterns). Then come the encoding byte and the
+    /// layout above, applied to the bit patterns as `i64` values. 5 is not an encoding, so a
+    /// release without `f64` support rejects these bytes instead of reading them as `i64`.
+    ///
     /// ```
     /// use shrewd_rs::Shrewd;
     ///
@@ -268,6 +304,11 @@ impl<T: Element> Shrewd<T> {
     /// assert_eq!(&bytes[..2], &[1, 4]);
     /// assert_eq!(&bytes[2..10], &1_000_000u64.to_le_bytes());
     /// assert_eq!(&bytes[10..], &(-1i64).to_le_bytes());
+    ///
+    /// // The same for f64 values, after the version, the f64 marker and the scale byte.
+    /// let bytes = Shrewd::pack(vec![-1.5f64; 1_000_000]).to_bytes();
+    /// assert_eq!(&bytes[..4], &[1, 5, 255, 4]);
+    /// assert_eq!(&bytes[12..], &(-1.5f64).to_bits().to_le_bytes());
     /// ```
     pub fn to_bytes(&self) -> Vec<u8> {
         Compressor::to_bytes(self)
@@ -283,8 +324,9 @@ impl<T: Element> Shrewd<T> {
     /// # Errors
     ///
     /// Returns a [`DecodeError`] if the input is too short, was written in a format version this
-    /// release cannot read, names an unknown encoding or width, or contains a dictionary index
-    /// outside the dictionary. See [`DecodeError`] for the cases.
+    /// release cannot read, names an unknown encoding or width, contains a dictionary index
+    /// outside the dictionary, or holds values of the other type (`f64` bytes read as
+    /// `Shrewd<i64>`, or the reverse). See [`DecodeError`] for the cases.
     ///
     /// Every value that this method accepts can be read without a panic. Bytes after the end of
     /// the encoded data are ignored.

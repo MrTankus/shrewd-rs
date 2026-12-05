@@ -4,7 +4,7 @@ use super::lookup::{MAX_VALUES, ValueIndex};
 use super::sizes::{DataSize, HyperLogLog, IndexSize};
 use super::{
     Compressor, CompressorType, ConstantCompressor, DictionaryCompressor, Inner, OffsetCompressor,
-    Shrewd, SizeCompressor,
+    SizeCompressor,
 };
 use std::cmp::max;
 use std::mem::{size_of, size_of_val};
@@ -40,10 +40,13 @@ fn expect_header(reader: &mut Reader, expected: CompressorType) -> Result<(), De
     }
 }
 
-impl Compressor for Shrewd {
+// Chooses the encoding for `i64` values, and forwards every operation to the one it holds.
+impl Compressor for Inner {
+    type Value = i64;
+
     fn pack(mut v: Vec<i64>) -> Self {
         if v.is_empty() {
-            return Shrewd(Inner::Size(SizeCompressor::pack(v)));
+            return Inner::Size(SizeCompressor::pack(v));
         }
 
         // Pass 1: the minimum and maximum. Written without branches so that it vectorizes.
@@ -52,10 +55,7 @@ impl Compressor for Shrewd {
             .fold((i64::MAX, i64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
 
         if min_val == max_val {
-            return Shrewd(Inner::Constant(ConstantCompressor::_compress(
-                min_val,
-                v.len(),
-            )));
+            return Inner::Constant(ConstantCompressor::_compress(min_val, v.len()));
         }
 
         let size_width = max(DataSize::calculate(min_val), DataSize::calculate(max_val));
@@ -74,27 +74,23 @@ impl Compressor for Shrewd {
             let index_size = IndexSize::calculate(lookup.len() - 1);
             let dictionary_bytes = v.len() * index_size as usize + lookup.len() * size_of::<i64>();
             if dictionary_bytes < plain_bytes {
-                return Shrewd(Inner::Dictionary(DictionaryCompressor::from_indices(
+                return Inner::Dictionary(DictionaryCompressor::from_indices(
                     v, lookup, index_size,
-                )));
+                ));
             }
             DictionaryCompressor::restore_values(&mut v, &lookup);
         }
 
         if offset_width < size_width {
-            Shrewd(Inner::Offset(OffsetCompressor::_compress(
-                v,
-                center,
-                offset_width,
-            )))
+            Inner::Offset(OffsetCompressor::_compress(v, center, offset_width))
         } else {
-            Shrewd(Inner::Size(SizeCompressor::_compress(v, size_width)))
+            Inner::Size(SizeCompressor::_compress(v, size_width))
         }
     }
 
     #[inline(always)]
     fn get(&self, index: usize) -> Option<i64> {
-        match &self.0 {
+        match self {
             Inner::Size(c) => c.get(index),
             Inner::Offset(c) => c.get(index),
             Inner::Dictionary(c) => c.get(index),
@@ -105,7 +101,7 @@ impl Compressor for Shrewd {
     #[inline]
     fn memory_size(&self) -> usize {
         // Includes the small stack-overhead variant size of the tracking enum container itself
-        match &self.0 {
+        match self {
             Inner::Size(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
             Inner::Offset(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
             Inner::Dictionary(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
@@ -115,7 +111,7 @@ impl Compressor for Shrewd {
 
     #[inline]
     fn len(&self) -> usize {
-        match &self.0 {
+        match self {
             Inner::Size(c) => c.len(),
             Inner::Offset(c) => c.len(),
             Inner::Dictionary(c) => c.len(),
@@ -125,7 +121,7 @@ impl Compressor for Shrewd {
 
     #[inline(always)]
     fn compressor_type(&self) -> CompressorType {
-        match &self.0 {
+        match self {
             Inner::Size(c) => c.compressor_type(),
             Inner::Offset(c) => c.compressor_type(),
             Inner::Dictionary(c) => c.compressor_type(),
@@ -134,7 +130,7 @@ impl Compressor for Shrewd {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        match &self.0 {
+        match self {
             Inner::Size(c) => c.to_bytes(),
             Inner::Offset(c) => c.to_bytes(),
             Inner::Dictionary(c) => c.to_bytes(),
@@ -144,23 +140,17 @@ impl Compressor for Shrewd {
 
     fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
         match read_header(&mut Reader::new(data))? {
-            CompressorType::Size => {
-                SizeCompressor::from_bytes(data).map(|c| Shrewd(Inner::Size(c)))
-            }
-            CompressorType::Offset => {
-                OffsetCompressor::from_bytes(data).map(|c| Shrewd(Inner::Offset(c)))
-            }
+            CompressorType::Size => SizeCompressor::from_bytes(data).map(Inner::Size),
+            CompressorType::Offset => OffsetCompressor::from_bytes(data).map(Inner::Offset),
             CompressorType::Dictionary => {
-                DictionaryCompressor::from_bytes(data).map(|c| Shrewd(Inner::Dictionary(c)))
+                DictionaryCompressor::from_bytes(data).map(Inner::Dictionary)
             }
-            CompressorType::Constant => {
-                ConstantCompressor::from_bytes(data).map(|c| Shrewd(Inner::Constant(c)))
-            }
+            CompressorType::Constant => ConstantCompressor::from_bytes(data).map(Inner::Constant),
         }
     }
 
     fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
-        match &self.0 {
+        match self {
             Inner::Size(c) => c.decode_into(start, out),
             Inner::Offset(c) => c.decode_into(start, out),
             Inner::Dictionary(c) => c.decode_into(start, out),
@@ -226,6 +216,8 @@ fn read_value(data: &[u8], width: DataSize, index: usize) -> Option<i64> {
 }
 
 impl Compressor for SizeCompressor {
+    type Value = i64;
+
     fn pack(v: Vec<i64>) -> Self {
         let mut size = DataSize::I8;
         for &value in v.iter() {
@@ -343,6 +335,8 @@ impl OffsetCompressor {
 }
 
 impl Compressor for OffsetCompressor {
+    type Value = i64;
+
     fn pack(v: Vec<i64>) -> Self {
         if v.is_empty() {
             return OffsetCompressor {
@@ -596,6 +590,8 @@ impl DictionaryCompressor {
 }
 
 impl Compressor for DictionaryCompressor {
+    type Value = i64;
+
     fn pack(v: Vec<i64>) -> Self {
         match Self::_compress(v) {
             Ok(dictionary) => dictionary,
@@ -726,6 +722,8 @@ impl ConstantCompressor {
     }
 }
 impl Compressor for ConstantCompressor {
+    type Value = i64;
+
     fn pack(v: Vec<i64>) -> Self {
         match v.len() {
             0 => panic!("empty vector"),
@@ -776,6 +774,7 @@ impl Compressor for ConstantCompressor {
 mod tests {
 
     use super::*;
+    use crate::shrewd::Shrewd;
     use crate::shrewd::iter::DEFAULT_BLOCK_SIZE as BLOCK_SIZE;
     use rand::distr::{Distribution, StandardUniform};
 
@@ -1181,7 +1180,11 @@ mod tests {
 
     /// Encodes `compressor`, decodes the bytes, and checks the copy holds exactly `data`
     /// and re-encodes to the same bytes.
-    fn assert_round_trip<C: Compressor + IntoShrewd>(compressor: C, data: &[i64], label: &str) {
+    fn assert_round_trip<C: Compressor<Value = i64> + IntoShrewd>(
+        compressor: C,
+        data: &[i64],
+        label: &str,
+    ) {
         let bytes = compressor.to_bytes();
         let decoded = C::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.len(), data.len(), "{label}: length");
@@ -1299,7 +1302,7 @@ mod tests {
         let huge = usize::MAX;
         bytes[HEADER_SIZE..HEADER_SIZE + LEN_SIZE].copy_from_slice(&(huge as u64).to_le_bytes());
 
-        let packed = Shrewd::from_bytes(&bytes).unwrap();
+        let packed = Shrewd::<i64>::from_bytes(&bytes).unwrap();
         assert_eq!(packed.compressor_type(), CompressorType::Constant);
         assert_eq!(packed.len(), huge);
         assert_eq!(packed.get(0), Some(5));
@@ -1314,7 +1317,7 @@ mod tests {
 
         // A length of 0 is valid too: an empty vector.
         bytes[HEADER_SIZE..HEADER_SIZE + LEN_SIZE].copy_from_slice(&0u64.to_le_bytes());
-        let empty = Shrewd::from_bytes(&bytes).unwrap();
+        let empty = Shrewd::<i64>::from_bytes(&bytes).unwrap();
         assert!(empty.is_empty());
         assert_eq!(empty.get(0), None);
         assert_eq!(empty.iter().next(), None);
@@ -1322,7 +1325,7 @@ mod tests {
 
     /// `decode_into` must return exactly what `get` returns, for starts inside, at and past the
     /// end, and for buffers shorter and longer than what remains, without writing past `n`.
-    fn assert_decode_into_matches_get<C: Compressor>(compressor: &C, label: &str) {
+    fn assert_decode_into_matches_get<C: Compressor<Value = i64>>(compressor: &C, label: &str) {
         // Pre-fills the buffer; any value that never appears in the test data works.
         const UNTOUCHED: i64 = 7_777_777;
         let len = compressor.len();
@@ -1453,7 +1456,7 @@ mod tests {
     }
 
     /// Every strict prefix of a valid encoding must fail to decode instead of panicking.
-    fn assert_truncation_is_eof<C: Compressor>(compressor: C, label: &str) {
+    fn assert_truncation_is_eof<C: Compressor<Value = i64>>(compressor: C, label: &str) {
         let bytes = compressor.to_bytes();
         for len in 0..bytes.len() {
             assert_eq!(
@@ -1485,7 +1488,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            Shrewd::from_bytes(&[FORMAT_VERSION, 9]).err(),
+            Shrewd::<i64>::from_bytes(&[FORMAT_VERSION, 9]).err(),
             Some(DecodeError::InvalidCompressorType(9))
         );
 
@@ -1511,7 +1514,7 @@ mod tests {
         let mut bytes = Shrewd::pack(vec![1, 2, 3]).to_bytes();
         bytes[0] = FORMAT_VERSION + 1;
         assert_eq!(
-            Shrewd::from_bytes(&bytes).err(),
+            Shrewd::<i64>::from_bytes(&bytes).err(),
             Some(DecodeError::UnsupportedVersion(FORMAT_VERSION + 1))
         );
         assert_eq!(
@@ -1579,7 +1582,7 @@ mod tests {
             Some(DecodeError::InvalidDictionaryIndex(5))
         );
         assert_eq!(
-            Shrewd::from_bytes(&bytes).err(),
+            Shrewd::<i64>::from_bytes(&bytes).err(),
             Some(DecodeError::InvalidDictionaryIndex(5))
         );
 
@@ -1792,7 +1795,7 @@ mod tests {
 
         assert_eq!(packed.iter().count(), 1000);
         assert_eq!(packed.iter().last(), Some(data[999]));
-        let empty = Shrewd::pack(vec![]);
+        let empty = Shrewd::<i64>::pack(vec![]);
         assert_eq!(empty.iter().last(), None);
         assert_eq!(empty.iter().count(), 0);
         #[allow(clippy::iter_nth_zero)] // `nth` is overridden, so it is tested directly

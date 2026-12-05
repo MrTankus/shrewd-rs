@@ -1,6 +1,6 @@
 //! The iterator returned by [`Shrewd::iter`] and [`Shrewd::iter_buffered`].
 
-use super::Shrewd;
+use super::{Element, Shrewd};
 
 /// The number of values that [`Shrewd::iter`] decodes at a time.
 ///
@@ -16,32 +16,34 @@ pub const DEFAULT_BLOCK_SIZE: usize = 64;
 /// The iterator knows exactly how many values are left, so `len()` works and `collect()`
 /// allocates once. Methods built on `fold`, such as `sum` and `for_each`, decode whole blocks
 /// at a time and are faster than a `for` loop.
+///
+/// `T` comes after `BLOCK`, so that `Iter<'_, 1024>` still names an iterator over `i64` values.
 #[derive(Debug, Clone)]
-pub struct Iter<'a, const BLOCK: usize = DEFAULT_BLOCK_SIZE> {
-    source: &'a Shrewd,
+pub struct Iter<'a, const BLOCK: usize = DEFAULT_BLOCK_SIZE, T: Element = i64> {
+    source: &'a Shrewd<T>,
     next_start: usize,
-    buffer: [i64; BLOCK],
+    buffer: [T; BLOCK],
     pos: usize,
     filled: usize,
 }
 
-impl<'a, const BLOCK: usize> Iter<'a, BLOCK> {
-    pub(crate) fn new(source: &'a Shrewd) -> Self {
+impl<'a, const BLOCK: usize, T: Element> Iter<'a, BLOCK, T> {
+    pub(crate) fn new(source: &'a Shrewd<T>) -> Self {
         // With an empty buffer, decode_into would always return 0 and the iterator would
         // silently yield nothing; reject it at compile time instead.
         const { assert!(BLOCK > 0, "the iterator block size must be at least 1") };
         Self {
             source,
             next_start: 0,
-            buffer: [0; BLOCK],
+            buffer: [T::default(); BLOCK],
             pos: 0,
             filled: 0,
         }
     }
 }
 
-impl<const BLOCK: usize> Iterator for Iter<'_, BLOCK> {
-    type Item = i64;
+impl<const BLOCK: usize, T: Element> Iterator for Iter<'_, BLOCK, T> {
+    type Item = T;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -115,12 +117,12 @@ impl<const BLOCK: usize> Iterator for Iter<'_, BLOCK> {
     }
 }
 
-impl<const BLOCK: usize> ExactSizeIterator for Iter<'_, BLOCK> {}
-impl<const BLOCK: usize> std::iter::FusedIterator for Iter<'_, BLOCK> {}
+impl<const BLOCK: usize, T: Element> ExactSizeIterator for Iter<'_, BLOCK, T> {}
+impl<const BLOCK: usize, T: Element> std::iter::FusedIterator for Iter<'_, BLOCK, T> {}
 
-impl<'a> IntoIterator for &'a Shrewd {
-    type Item = i64;
-    type IntoIter = Iter<'a>;
+impl<'a, T: Element> IntoIterator for &'a Shrewd<T> {
+    type Item = T;
+    type IntoIter = Iter<'a, DEFAULT_BLOCK_SIZE, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }

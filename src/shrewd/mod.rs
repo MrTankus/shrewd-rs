@@ -79,17 +79,43 @@ impl fmt::Display for CompressorType {
     }
 }
 
-// The operations every encoding provides. It is private to the crate: users call the methods on
-// `Shrewd`, which forward to the encoding it holds.
-pub(crate) trait Compressor: Sized {
-    fn pack(v: Vec<i64>) -> Self;
-    fn get(&self, index: usize) -> Option<i64>;
+/// A type of value that a [`Shrewd`] can hold.
+///
+/// It is implemented for `i64`. It cannot be implemented outside this crate, because each type
+/// needs its own encoders.
+pub trait Element: sealed::Sealed {}
+
+impl Element for i64 {}
+
+mod sealed {
+    use super::{Compressor, Inner};
+
+    /// The part of [`Element`](super::Element) that users cannot name or implement: how each
+    /// type of value is stored.
+    pub trait Sealed: Copy + Default + std::fmt::Debug {
+        /// What a `Shrewd` holding this type stores.
+        type Repr: Compressor<Value = Self> + std::fmt::Debug;
+    }
+
+    impl Sealed for i64 {
+        type Repr = Inner;
+    }
+}
+
+// The operations every encoding provides. It cannot be named outside the crate: users call the
+// methods on `Shrewd`, which forward to the encoding it holds.
+pub trait Compressor: Sized {
+    /// The type of the values that are stored.
+    type Value: Copy;
+
+    fn pack(v: Vec<Self::Value>) -> Self;
+    fn get(&self, index: usize) -> Option<Self::Value>;
     fn memory_size(&self) -> usize;
     fn len(&self) -> usize;
     fn compressor_type(&self) -> CompressorType;
     fn to_bytes(&self) -> Vec<u8>;
     fn from_bytes(data: &[u8]) -> Result<Self, DecodeError>;
-    fn decode_into(&self, start: usize, out: &mut [i64]) -> usize;
+    fn decode_into(&self, start: usize, out: &mut [Self::Value]) -> usize;
 }
 
 /// A compressed, read-only vector of `i64` values.
@@ -111,9 +137,9 @@ pub(crate) trait Compressor: Sized {
 /// }
 /// ```
 #[derive(Debug)]
-pub struct Shrewd(Inner);
+pub struct Shrewd<T: Element = i64>(T::Repr);
 
-impl Shrewd {
+impl<T: Element> Shrewd<T> {
     /// Compresses `v`, taking ownership of it.
     ///
     /// The input vector is freed once the result is built, so the input is never copied. An
@@ -125,7 +151,7 @@ impl Shrewd {
     /// let packed = Shrewd::pack(vec![10, 20, 30]);
     /// assert_eq!(packed.len(), 3);
     /// ```
-    pub fn pack(v: Vec<i64>) -> Self {
+    pub fn pack(v: Vec<T>) -> Self {
         Compressor::pack(v)
     }
 
@@ -139,7 +165,7 @@ impl Shrewd {
     /// assert_eq!(packed.get(3), None);
     /// ```
     #[inline]
-    pub fn get(&self, index: usize) -> Option<i64> {
+    pub fn get(&self, index: usize) -> Option<T> {
         Compressor::get(self, index)
     }
 
@@ -174,7 +200,8 @@ impl Shrewd {
     /// ```
     /// use shrewd_rs::Shrewd;
     ///
-    /// assert!(Shrewd::pack(Vec::new()).is_empty());
+    /// // An empty vector has no element type, so name it.
+    /// assert!(Shrewd::<i64>::pack(Vec::new()).is_empty());
     /// assert!(!Shrewd::pack(vec![1]).is_empty());
     /// ```
     #[inline]
@@ -262,16 +289,24 @@ impl Shrewd {
     /// Every value that this method accepts can be read without a panic. Bytes after the end of
     /// the encoded data are ignored.
     ///
+    /// The bytes are only read when the program runs, so they cannot tell the compiler which
+    /// type of value to return. When nothing else in the code says it, name the type:
+    /// `Shrewd::<i64>::from_bytes(...)`, or `let restored: Shrewd = ...`, where `Shrewd` on
+    /// its own means `Shrewd<i64>`.
+    ///
     /// ```
     /// use shrewd_rs::{DecodeError, Shrewd};
     ///
     /// let bytes = Shrewd::pack(vec![10, 20, 30]).to_bytes();
     ///
-    /// let restored = Shrewd::from_bytes(&bytes)?;
+    /// let restored: Shrewd = Shrewd::from_bytes(&bytes)?;
     /// assert_eq!(restored.get(1), Some(20));
     ///
     /// // Input that ends too early is reported as an error.
-    /// assert_eq!(Shrewd::from_bytes(&bytes[..4]).err(), Some(DecodeError::UnexpectedEOF));
+    /// assert_eq!(
+    ///     Shrewd::<i64>::from_bytes(&bytes[..4]).err(),
+    ///     Some(DecodeError::UnexpectedEOF)
+    /// );
     /// # Ok::<(), DecodeError>(())
     /// ```
     pub fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
@@ -299,7 +334,7 @@ impl Shrewd {
     /// assert_eq!(packed.decode_into(96, &mut buffer), 4);
     /// ```
     #[inline]
-    pub fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
+    pub fn decode_into(&self, start: usize, out: &mut [T]) -> usize {
         Compressor::decode_into(self, start, out)
     }
 
@@ -315,7 +350,7 @@ impl Shrewd {
     /// let packed = Shrewd::pack(vec![1, 2, 3]);
     /// assert_eq!(packed.iter().sum::<i64>(), 6);
     /// ```
-    pub fn iter(&self) -> iter::Iter<'_> {
+    pub fn iter(&self) -> iter::Iter<'_, { iter::DEFAULT_BLOCK_SIZE }, T> {
         iter::Iter::new(self)
     }
 
@@ -334,8 +369,53 @@ impl Shrewd {
     /// let total = packed.iter_buffered::<1024>().fold(0i64, |sum, value| sum + value);
     /// assert_eq!(total, 49_995_000);
     /// ```
-    pub fn iter_buffered<const BLOCK: usize>(&self) -> iter::Iter<'_, BLOCK> {
+    pub fn iter_buffered<const BLOCK: usize>(&self) -> iter::Iter<'_, BLOCK, T> {
         iter::Iter::new(self)
+    }
+}
+
+// `Shrewd` is a thin wrapper: every operation goes to the representation of its value type.
+impl<T: Element> Compressor for Shrewd<T> {
+    type Value = T;
+
+    #[inline(always)]
+    fn pack(v: Vec<T>) -> Self {
+        Shrewd(T::Repr::pack(v))
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> Option<T> {
+        self.0.get(index)
+    }
+
+    #[inline(always)]
+    fn memory_size(&self) -> usize {
+        self.0.memory_size()
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn compressor_type(&self) -> CompressorType {
+        self.0.compressor_type()
+    }
+
+    #[inline(always)]
+    fn to_bytes(&self) -> Vec<u8> {
+        self.0.to_bytes()
+    }
+
+    #[inline(always)]
+    fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
+        T::Repr::from_bytes(data).map(Shrewd)
+    }
+
+    #[inline(always)]
+    fn decode_into(&self, start: usize, out: &mut [T]) -> usize {
+        self.0.decode_into(start, out)
     }
 }
 
@@ -351,8 +431,8 @@ impl Shrewd {
 /// // `values` has been moved into `packed` and can no longer be used.
 /// // Clone it first if you still need it: `Shrewd::from(values.clone())`.
 /// ```
-impl From<Vec<i64>> for Shrewd {
-    fn from(values: Vec<i64>) -> Self {
+impl<T: Element> From<Vec<T>> for Shrewd<T> {
+    fn from(values: Vec<T>) -> Self {
         Shrewd::pack(values)
     }
 }
@@ -380,14 +460,14 @@ impl From<Vec<i64>> for Shrewd {
 /// let packed: Shrewd = values.into_iter().filter(|&x| x != 6).collect();
 /// assert_eq!(packed.len(), 2);
 /// ```
-impl FromIterator<i64> for Shrewd {
-    fn from_iter<I: IntoIterator<Item = i64>>(iter: I) -> Self {
+impl<T: Element> FromIterator<T> for Shrewd<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         Shrewd::pack(iter.into_iter().collect())
     }
 }
 
 #[derive(Debug)]
-pub(crate) enum Inner {
+pub enum Inner {
     Size(SizeCompressor),
     Offset(OffsetCompressor),
     Dictionary(DictionaryCompressor),
@@ -395,27 +475,27 @@ pub(crate) enum Inner {
 }
 
 #[derive(Debug)]
-pub(crate) struct SizeCompressor {
+pub struct SizeCompressor {
     pub(crate) data: Vec<u8>,
     pub(crate) data_size: DataSize,
 }
 
 #[derive(Debug)]
-pub(crate) struct OffsetCompressor {
+pub struct OffsetCompressor {
     pub(crate) data: Vec<u8>,
     pub(crate) data_size: DataSize,
     pub(crate) center: i64,
 }
 
 #[derive(Debug)]
-pub(crate) struct DictionaryCompressor {
+pub struct DictionaryCompressor {
     pub(crate) data: Vec<u8>,
     pub(crate) unique_values: Vec<i64>,
     pub(crate) index_size: IndexSize,
 }
 
 #[derive(Debug)]
-pub(crate) struct ConstantCompressor {
+pub struct ConstantCompressor {
     pub(crate) data: i64,
     pub(crate) length: usize,
 }

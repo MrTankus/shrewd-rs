@@ -44,7 +44,7 @@ fn from_bytes<D: Dataset>(bencher: Bencher, len: usize) {
     let bytes = common::packed::<D>(len).to_bytes();
     bencher
         .counter(BytesCount::new(bytes.len()))
-        .bench(|| Shrewd::from_bytes(black_box(&bytes)).unwrap());
+        .bench(|| Shrewd::<i64>::from_bytes(black_box(&bytes)).unwrap());
 }
 
 // ---------------------------------------------------------------------------------------------

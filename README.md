@@ -46,7 +46,7 @@ Add `shrewd-rs` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-shrewd-rs = "0.1.0"
+shrewd-rs = "0.2.0"
 ```
 
 Everything is available from the crate root: `Shrewd`, `CompressorType`, `DecodeError`, `Iter` and `DEFAULT_BLOCK_SIZE`.
@@ -169,11 +169,12 @@ fn round_trip() -> Result<(), DecodeError> {
     let packed = Shrewd::pack(vec![10, 20, 30]);
     let bytes: Vec<u8> = packed.to_bytes();
 
-    let restored = Shrewd::from_bytes(&bytes)?;
+    // The bytes can't tell the compiler the value type, so name it (`Shrewd` means `Shrewd<i64>`).
+    let restored: Shrewd = Shrewd::from_bytes(&bytes)?;
     assert_eq!(restored.iter().collect::<Vec<_>>(), vec![10, 20, 30]);
 
     // Truncated or malformed input is reported, not panicked on.
-    assert_eq!(Shrewd::from_bytes(&bytes[..3]).err(), Some(DecodeError::UnexpectedEOF));
+    assert_eq!(Shrewd::<i64>::from_bytes(&bytes[..3]).err(), Some(DecodeError::UnexpectedEOF));
     Ok(())
 }
 ```

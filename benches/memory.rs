@@ -100,7 +100,7 @@ fn report<D: Dataset>(len: usize) {
 
     let to_bytes = measure(|| packed.to_bytes());
     let bytes = to_bytes.value;
-    let from_bytes = measure(|| Shrewd::from_bytes(&bytes).unwrap());
+    let from_bytes = measure(|| Shrewd::<i64>::from_bytes(&bytes).unwrap());
 
     println!(
         "{:<10} {:>9} | {:>11} {:>11} {:>11} {:>11} {:>6.1}% | {:>11} {:>11}",

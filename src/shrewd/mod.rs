@@ -16,7 +16,9 @@ use sizes::{DataSize, IndexSize};
 /// The encoding that [`Shrewd::pack`] chose for the data.
 ///
 /// For `f64` values, it is the encoding of the integers the values were turned into: their
-/// decimal digits, or their bit patterns (see [`Shrewd::decimal_places`]).
+/// decimal digits, or their bit patterns (see [`Shrewd`]). So the same encoding can take
+/// different space: `Size` is 2 bytes per value for prices stored as cents, but 8 for bit
+/// patterns. [`Shrewd::memory_size`] gives the actual size.
 ///
 /// New encodings may be added in future releases, so a `match` on this type needs a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -155,7 +157,10 @@ pub trait Compressor: Sized {
 /// stored as 1999 with 2 places. Otherwise they are the values' bit patterns. Either way every
 /// value comes back with exactly its bits, including `-0.0`, infinities, and NaNs with their
 /// payloads. Bit patterns save memory only when the data has few distinct values or one value
-/// everywhere; see [`decimal_places`](Shrewd::decimal_places).
+/// everywhere.
+///
+/// One value without a decimal form, such as NaN, an infinity, `-0.0` or 1/3, stores all the
+/// values as bit patterns. So if NaN marks missing values, the decimal saving is lost.
 ///
 /// ```
 /// use shrewd_rs::{CompressorType, Shrewd};
@@ -163,10 +168,14 @@ pub trait Compressor: Sized {
 /// // Prices from 0.01 to 299.99 are 1 to 29,999 hundredths: 2 bytes each instead of 8.
 /// let prices: Vec<f64> = (1..=29_999).map(|cents| cents as f64 / 100.0).collect();
 /// let packed = Shrewd::pack(prices);
-/// assert_eq!(packed.decimal_places(), Some(2));
 /// assert_eq!(packed.compressor_type(), CompressorType::Size);
 /// assert_eq!(packed.get(1_998), Some(19.99));
 /// assert!(packed.memory_size() < 2 * 29_999 + 100);
+///
+/// // One NaN, and every value is stored as its 64-bit pattern.
+/// let mut with_gap: Vec<f64> = (1..=29_999).map(|cents| cents as f64 / 100.0).collect();
+/// with_gap[100] = f64::NAN;
+/// assert!(Shrewd::pack(with_gap).memory_size() > 8 * 29_999);
 ///
 /// // Bit for bit: the sign of zero is kept.
 /// let zeros = Shrewd::pack(vec![-0.0f64; 10]);
@@ -469,31 +478,6 @@ impl<T: Element> Compressor for Shrewd<T> {
     #[inline(always)]
     fn decode_into(&self, start: usize, out: &mut [T]) -> usize {
         self.0.decode_into(start, out)
-    }
-}
-
-impl Shrewd<f64> {
-    /// Returns the number of decimal places the values are stored with, or `None` if they are
-    /// stored as their bit patterns.
-    ///
-    /// When every value is a decimal with at most 18 places, such as a price, [`pack`](Self::pack)
-    /// stores each value as its digits, read back by dividing by a power of ten: 19.99 is stored
-    /// as 1999 with 2 places. Every value still comes back with exactly its bits. If any value
-    /// has no such form, for example NaN, an infinity, `-0.0` or 1/3, all values are stored as
-    /// bit patterns.
-    ///
-    /// ```
-    /// use shrewd_rs::Shrewd;
-    ///
-    /// let prices = Shrewd::pack(vec![19.99, 5.0, 120.5]);
-    /// assert_eq!(prices.decimal_places(), Some(2));
-    /// assert_eq!(prices.get(0), Some(19.99));
-    ///
-    /// let with_nan = Shrewd::pack(vec![19.99, f64::NAN]);
-    /// assert_eq!(with_nan.decimal_places(), None);
-    /// ```
-    pub fn decimal_places(&self) -> Option<u8> {
-        self.0.decimal_places()
     }
 }
 

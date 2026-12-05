@@ -131,6 +131,8 @@ pub struct FloatCompressor {
     scale: Scale,
 }
 
+// Only tests need to know the scale chosen; users see its effect in `memory_size`.
+#[cfg(test)]
 impl FloatCompressor {
     /// The number of decimal places the values are stored with, or `None` if they are stored
     /// as bit patterns.
@@ -327,7 +329,11 @@ mod tests {
     ) -> Shrewd<f64> {
         let packed = Shrewd::pack(values.clone());
         assert_eq!(packed.compressor_type(), expected_type, "{label}: encoding");
-        assert_eq!(packed.decimal_places(), expected_places, "{label}: places");
+        assert_eq!(
+            packed.0.decimal_places(),
+            expected_places,
+            "{label}: places"
+        );
         assert_reads_exactly(&packed, &values, label);
         let bytes = packed.to_bytes();
         let scale = expected_places.unwrap_or(SCALE_BITS);
@@ -343,7 +349,7 @@ mod tests {
             "{label}: restored encoding"
         );
         assert_eq!(
-            restored.decimal_places(),
+            restored.0.decimal_places(),
             expected_places,
             "{label}: restored places"
         );
@@ -519,7 +525,7 @@ mod tests {
             let mut values = prices(4096);
             values[4000] = bad;
             let packed = Shrewd::pack(values.clone());
-            assert_eq!(packed.decimal_places(), None, "{label}");
+            assert_eq!(packed.0.decimal_places(), None, "{label}");
             assert_reads_exactly(&packed, &values, label);
         }
     }
@@ -685,7 +691,7 @@ mod tests {
     fn test_iterator_skips_without_decoding() {
         let values: Vec<f64> = (0..1000).map(|i| i as f64 * 0.5).collect();
         let packed = Shrewd::pack(values.clone());
-        assert_eq!(packed.decimal_places(), Some(1));
+        assert_eq!(packed.0.decimal_places(), Some(1));
         assert_eq!(packed.iter().nth(777), Some(values[777]));
         assert_eq!(packed.iter().last(), Some(values[999]));
         assert_eq!(packed.iter().skip(10).len(), 990);

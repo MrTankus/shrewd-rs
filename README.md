@@ -203,7 +203,7 @@ fn round_trip() -> Result<(), DecodeError> {
 
 `Shrewd<f64>` works like `Shrewd<i64>`, with the same methods. `pack` turns the values into integers and stores them with the same four encodings:
 
-* **Decimals.** When every value is a decimal with at most 18 places, each one is stored as its digits: 19.99 becomes 1999 with 2 places, and is read back as 1999 / 100. `decimal_places()` tells you the number of places.
+* **Decimals.** When every value is a decimal with at most 18 places, each one is stored as its digits: 19.99 becomes 1999 with 2 places, and is read back as 1999 / 100.
 * **Bit patterns** otherwise: each value is stored as its 64 bits.
 
 ```rust
@@ -212,9 +212,9 @@ use shrewd_rs::{CompressorType, Shrewd};
 // Prices from 0.01 to 299.99 are 1 to 29,999 hundredths: 2 bytes each instead of 8.
 let prices: Vec<f64> = (1..=29_999).map(|cents| cents as f64 / 100.0).collect();
 let packed = Shrewd::pack(prices);
-assert_eq!(packed.decimal_places(), Some(2));
 assert_eq!(packed.compressor_type(), CompressorType::Size);
 assert_eq!(packed.get(1_998), Some(19.99));
+assert!(packed.memory_size() < 2 * 29_999 + 100);
 ```
 
 | Floating-point data | Stored as | Bytes per value (`Vec<f64>`: 8) |

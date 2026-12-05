@@ -56,7 +56,8 @@ pub trait Value: Element + Copy + Default + Debug + Send + Sync + 'static {
     fn mix(self) -> u64;
     /// The values a plain `Vec` of this type is built from.
     fn vec_data(len: usize) -> Vec<Self>;
-    /// `Shrewd::decimal_places` for `f64`; always `None` for `i64`.
+    /// For `f64`, the number of decimal places the values are stored with, read from the scale
+    /// byte of `to_bytes` (`None`: bit patterns); always `None` for `i64`.
     fn decimal_places(packed: &Shrewd<Self>) -> Option<u8>;
 }
 
@@ -96,7 +97,12 @@ impl Value for f64 {
     }
 
     fn decimal_places(packed: &Shrewd<Self>) -> Option<u8> {
-        packed.decimal_places()
+        // `f64` bytes start with the format version, the f64 marker (5) and the scale: 0-18
+        // decimal places, or 255 for bit patterns.
+        match packed.to_bytes()[2] {
+            255 => None,
+            places => Some(places),
+        }
     }
 }
 

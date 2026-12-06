@@ -4,7 +4,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{Constant, Dataset, Dictionary, LENS, ManyDistinct, Offset, Size};
+use common::{
+    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64LateNan, F64LateRaises,
+    F64ManyDigits, F64Price, F64PriceWithNan, F64Random, F64Temperature, LENS, ManyDistinct,
+    Offset, Size,
+};
 use shrewd_rs::Shrewd;
 
 struct Counting;
@@ -85,7 +89,7 @@ fn human_readable(bytes: usize) -> String {
 
 fn report<D: Dataset>(len: usize) {
     let data = D::generate(len);
-    let input = data.len() * size_of::<i64>();
+    let input = data.len() * size_of::<D::Value>();
 
     // The input clone is made inside the measurement: `pack` consumes and frees it.
     let pack = measure(|| Shrewd::pack(data.clone()));
@@ -96,11 +100,11 @@ fn report<D: Dataset>(len: usize) {
         "dataset routed to the wrong strategy (len {len})"
     );
     let packed_heap = pack.retained as usize;
-    let reported_heap = packed.memory_size() - size_of::<Shrewd>();
+    let reported_heap = packed.memory_size() - size_of::<Shrewd<D::Value>>();
 
     let to_bytes = measure(|| packed.to_bytes());
     let bytes = to_bytes.value;
-    let from_bytes = measure(|| Shrewd::from_bytes(&bytes).unwrap());
+    let from_bytes = measure(|| Shrewd::<D::Value>::from_bytes(&bytes).unwrap());
 
     println!(
         "{:<10} {:>9} | {:>11} {:>11} {:>11} {:>11} {:>6.1}% | {:>11} {:>11}",
@@ -125,7 +129,7 @@ fn report<D: Dataset>(len: usize) {
 /// Total bytes a container of `len` values occupies: its heap plus the value itself.
 fn footprint<D: Dataset>(len: usize) -> (usize, usize) {
     let vec = measure(|| D::generate(len));
-    let vec_total = vec.retained as usize + size_of::<Vec<i64>>();
+    let vec_total = vec.retained as usize + size_of::<Vec<D::Value>>();
     let shrewd_total = common::packed::<D>(len).memory_size();
     (vec_total, shrewd_total)
 }
@@ -187,6 +191,35 @@ fn compare_with_vec() {
         (
             Constant::STRATEGY,
             [footprint::<Constant>(small), footprint::<Constant>(large)],
+        ),
+        (
+            F64Price::LABEL,
+            [footprint::<F64Price>(small), footprint::<F64Price>(large)],
+        ),
+        (
+            F64Temperature::LABEL,
+            [
+                footprint::<F64Temperature>(small),
+                footprint::<F64Temperature>(large),
+            ],
+        ),
+        (
+            F64Dictionary::LABEL,
+            [
+                footprint::<F64Dictionary>(small),
+                footprint::<F64Dictionary>(large),
+            ],
+        ),
+        (
+            F64Constant::LABEL,
+            [
+                footprint::<F64Constant>(small),
+                footprint::<F64Constant>(large),
+            ],
+        ),
+        (
+            F64Random::LABEL,
+            [footprint::<F64Random>(small), footprint::<F64Random>(large)],
         ),
     ] {
         for (len, (vec_total, shrewd_total)) in [small, large].into_iter().zip(sizes) {
@@ -266,6 +299,15 @@ fn main() {
         report::<Dictionary>(len);
         report::<ManyDistinct>(len);
         report::<Constant>(len);
+        report::<F64Price>(len);
+        report::<F64Temperature>(len);
+        report::<F64Dictionary>(len);
+        report::<F64Constant>(len);
+        report::<F64Random>(len);
+        report::<F64PriceWithNan>(len);
+        report::<F64LateNan>(len);
+        report::<F64LateRaises>(len);
+        report::<F64ManyDigits>(len);
     }
     compare_with_vec();
 }

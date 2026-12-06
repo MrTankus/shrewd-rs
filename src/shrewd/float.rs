@@ -12,9 +12,9 @@
 use std::mem::size_of;
 
 use super::codec::Reader;
-use super::compressors::{F64_TAG, FORMAT_VERSION, SCALE_BITS};
+use super::encodings::{F64_TAG, FORMAT_VERSION, SCALE_BITS};
 use super::errors::DecodeError;
-use super::{Compressor, CompressorType, IntCompressor};
+use super::{Container, Encoding, IntContainer};
 
 /// The most decimal places tried. 10^18 is exact as an `f64`, and an `i64` holds every 18-digit
 /// number.
@@ -144,14 +144,14 @@ fn first_misfit(values: &[f64], places: u8) -> Option<f64> {
 
 /// What a `Shrewd<f64>` holds: the integers the values were turned into, and how.
 #[derive(Debug)]
-pub struct FloatCompressor {
-    ints: IntCompressor,
+pub struct FloatContainer {
+    ints: IntContainer,
     scale: Scale,
 }
 
 // Only tests need to know the scale chosen; users see its effect in `memory_size`.
 #[cfg(test)]
-impl FloatCompressor {
+impl FloatContainer {
     /// The number of decimal places the values are stored with, or `None` if they are stored
     /// as bit patterns.
     pub(crate) fn decimal_places(&self) -> Option<u8> {
@@ -162,7 +162,7 @@ impl FloatCompressor {
     }
 }
 
-impl Compressor for FloatCompressor {
+impl Container for FloatContainer {
     type Value = f64;
 
     fn pack(v: Vec<f64>) -> Self {
@@ -179,8 +179,8 @@ impl Compressor for FloatCompressor {
                 (ints, Scale::Bits)
             }
         };
-        FloatCompressor {
-            ints: IntCompressor::pack(ints),
+        FloatContainer {
+            ints: IntContainer::pack(ints),
             scale,
         }
     }
@@ -195,8 +195,8 @@ impl Compressor for FloatCompressor {
     }
 
     fn memory_size(&self) -> usize {
-        // `IntCompressor` counts its own size; replace it with the size of this whole struct.
-        self.ints.memory_size() - size_of::<IntCompressor>() + size_of::<Self>()
+        // `IntContainer` counts its own size; replace it with the size of this whole struct.
+        self.ints.memory_size() - size_of::<IntContainer>() + size_of::<Self>()
     }
 
     #[inline]
@@ -205,8 +205,8 @@ impl Compressor for FloatCompressor {
     }
 
     #[inline(always)]
-    fn compressor_type(&self) -> CompressorType {
-        self.ints.compressor_type()
+    fn encoding(&self) -> Encoding {
+        self.ints.encoding()
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -227,18 +227,18 @@ impl Compressor for FloatCompressor {
         match reader.read_u8()? {
             F64_TAG => {}
             // A known encoding without the `f64` marker: the bytes hold `i64` values.
-            tag if CompressorType::from_tag(tag).is_ok() => {
+            tag if Encoding::from_tag(tag).is_ok() => {
                 return Err(DecodeError::WrongValueType {
                     expected: "f64",
                     found: "i64",
                 });
             }
-            other => return Err(DecodeError::InvalidCompressorType(other)),
+            other => return Err(DecodeError::InvalidEncoding(other)),
         }
         let scale = Scale::from_byte(reader.read_u8()?)?;
-        let compressor_type = CompressorType::from_tag(reader.read_u8()?)?;
-        let ints = IntCompressor::read_contents(compressor_type, &mut reader)?;
-        Ok(FloatCompressor { ints, scale })
+        let encoding = Encoding::from_tag(reader.read_u8()?)?;
+        let ints = IntContainer::read_contents(encoding, &mut reader)?;
+        Ok(FloatContainer { ints, scale })
     }
 
     #[inline]
@@ -367,12 +367,12 @@ mod tests {
     /// patterns), and that every read and a trip through bytes gives back exactly `values`.
     fn assert_round_trip(
         values: Vec<f64>,
-        expected_type: CompressorType,
+        expected_type: Encoding,
         expected_places: Option<u8>,
         label: &str,
     ) -> Shrewd<f64> {
         let packed = Shrewd::pack(values.clone());
-        assert_eq!(packed.compressor_type(), expected_type, "{label}: encoding");
+        assert_eq!(packed.encoding(), expected_type, "{label}: encoding");
         assert_eq!(
             packed.0.decimal_places(),
             expected_places,
@@ -388,7 +388,7 @@ mod tests {
         );
         let restored = Shrewd::<f64>::from_bytes(&bytes).unwrap();
         assert_eq!(
-            restored.compressor_type(),
+            restored.encoding(),
             expected_type,
             "{label}: restored encoding"
         );
@@ -408,18 +408,13 @@ mod tests {
     fn test_edge_values_round_trip_exactly() {
         // NaN, infinities and -0.0 have no decimal form; 19 distinct values in 19 are stored at
         // full width.
-        assert_round_trip(edge_values(), CompressorType::Size, None, "edge values");
+        assert_round_trip(edge_values(), Encoding::Size, None, "edge values");
     }
 
     #[test]
     fn test_repeated_edge_values_use_a_dictionary() {
         let values = edge_values().repeat(50);
-        assert_round_trip(
-            values,
-            CompressorType::Dictionary,
-            None,
-            "repeated edge values",
-        );
+        assert_round_trip(values, Encoding::Dictionary, None, "repeated edge values");
     }
 
     #[test]
@@ -433,8 +428,7 @@ mod tests {
         ];
         for (value, places) in cases {
             let label = format!("constant {:#x}", value.to_bits());
-            let packed =
-                assert_round_trip(vec![value; 1000], CompressorType::Constant, places, &label);
+            let packed = assert_round_trip(vec![value; 1000], Encoding::Constant, places, &label);
             assert_eq!(
                 packed.memory_size(),
                 size_of::<Shrewd<f64>>(),
@@ -448,7 +442,7 @@ mod tests {
         // `0.0 == -0.0`, but their bits differ, so they are not one constant, and -0.0 has no
         // decimal form: it would come back as 0.0.
         let values: Vec<f64> = [0.0, -0.0].repeat(500);
-        assert_round_trip(values, CompressorType::Dictionary, None, "signed zeros");
+        assert_round_trip(values, Encoding::Dictionary, None, "signed zeros");
     }
 
     #[test]
@@ -458,7 +452,7 @@ mod tests {
         let values: Vec<f64> = (0..5_000)
             .map(|_| rng.random::<f64>() * 1e6 - 5e5)
             .collect();
-        let packed = assert_round_trip(values.clone(), CompressorType::Size, None, "random");
+        let packed = assert_round_trip(values.clone(), Encoding::Size, None, "random");
         assert_eq!(
             packed.memory_size(),
             values.len() * 8 + size_of::<Shrewd<f64>>()
@@ -471,7 +465,7 @@ mod tests {
         // only 7,000: 2 bytes each around the center, instead of 8.
         let third = (1.0f64 / 3.0).to_bits();
         let values: Vec<f64> = (0..1000).map(|i| f64::from_bits(third + i * 7)).collect();
-        let packed = assert_round_trip(values, CompressorType::Offset, None, "close bits");
+        let packed = assert_round_trip(values, Encoding::Offset, None, "close bits");
         assert!(packed.memory_size() < 2 * 1000 + size_of::<Shrewd<f64>>() + 64);
     }
 
@@ -481,7 +475,7 @@ mod tests {
     fn test_prices_take_two_bytes() {
         let values = prices(10_000);
         // 1 to 29,999 hundredths fit in an i16.
-        let packed = assert_round_trip(values.clone(), CompressorType::Size, Some(2), "prices");
+        let packed = assert_round_trip(values.clone(), Encoding::Size, Some(2), "prices");
         assert_eq!(
             packed.memory_size(),
             values.len() * 2 + size_of::<Shrewd<f64>>()
@@ -494,12 +488,7 @@ mod tests {
         let values: Vec<f64> = (0..10_000)
             .map(|i| (150 + i * 37 % 255) as f64 / 10.0)
             .collect();
-        let packed = assert_round_trip(
-            values.clone(),
-            CompressorType::Offset,
-            Some(1),
-            "temperatures",
-        );
+        let packed = assert_round_trip(values.clone(), Encoding::Offset, Some(1), "temperatures");
         assert_eq!(
             packed.memory_size(),
             values.len() + size_of::<Shrewd<f64>>()
@@ -511,7 +500,7 @@ mod tests {
         let rates = [0.05, 0.075, 0.1, 0.125, 0.2];
         let values: Vec<f64> = (0..10_000).map(|i| rates[i * 7 % rates.len()]).collect();
         // Thousandths 50 to 200: a narrow band, so no table is needed.
-        let packed = assert_round_trip(values.clone(), CompressorType::Offset, Some(3), "rates");
+        let packed = assert_round_trip(values.clone(), Encoding::Offset, Some(3), "rates");
         assert_eq!(
             packed.memory_size(),
             values.len() + size_of::<Shrewd<f64>>()
@@ -521,14 +510,14 @@ mod tests {
     #[test]
     fn test_whole_numbers_use_no_decimal_places() {
         let values: Vec<f64> = (0..1_000).map(|i| (i * 3 - 1_500) as f64).collect();
-        assert_round_trip(values, CompressorType::Size, Some(0), "whole numbers");
+        assert_round_trip(values, Encoding::Size, Some(0), "whole numbers");
     }
 
     #[test]
     fn test_places_are_the_most_any_value_needs() {
         // 0.375 needs 3 places, so 0.5 and 2.0 are stored with 3 too: 500, 375 and 2000.
         let values = vec![0.5, 0.375, 2.0];
-        assert_round_trip(values, CompressorType::Size, Some(3), "most places");
+        assert_round_trip(values, Encoding::Size, Some(3), "most places");
     }
 
     #[test]
@@ -553,7 +542,7 @@ mod tests {
         values[99_999] = 12.345;
         // 1,001 distinct values from 0 to 99,900 thousandths: a 2-byte dictionary beats 4-byte
         // integers.
-        assert_round_trip(values, CompressorType::Dictionary, Some(3), "late value");
+        assert_round_trip(values, Encoding::Dictionary, Some(3), "late value");
     }
 
     #[test]
@@ -565,7 +554,7 @@ mod tests {
         let values = vec![2f64.powi(63), 0.5];
         assert!(fits(values[0], 0) && !fits(values[0], 1));
         assert_eq!(decimal_places(&values), None);
-        assert_round_trip(values, CompressorType::Size, None, "2^63 then 0.5");
+        assert_round_trip(values, Encoding::Size, None, "2^63 then 0.5");
     }
 
     #[test]
@@ -655,7 +644,7 @@ mod tests {
         let mut values = prices(100_000);
         values[99_999] = f64::NAN;
         // 29,999 distinct prices and one NaN: a 2-byte dictionary of the bit patterns.
-        assert_round_trip(values.clone(), CompressorType::Dictionary, None, "late NaN");
+        assert_round_trip(values.clone(), Encoding::Dictionary, None, "late NaN");
 
         // The same after the places were raised by an earlier value.
         values[10] = 0.125;
@@ -683,7 +672,7 @@ mod tests {
 
     #[test]
     fn test_f64_size() {
-        // The scale byte rounds `IntCompressor` (56 bytes, 8-byte aligned) up to 64.
+        // The scale byte rounds `IntContainer` (56 bytes, 8-byte aligned) up to 64.
         assert_eq!(size_of::<Shrewd<f64>>(), size_of::<Shrewd<i64>>() + 8);
     }
 
@@ -759,7 +748,7 @@ mod tests {
         unknown_tag[1] = 9;
         assert_eq!(
             Shrewd::<f64>::from_bytes(&unknown_tag).err(),
-            Some(DecodeError::InvalidCompressorType(9))
+            Some(DecodeError::InvalidEncoding(9))
         );
 
         for scale in [MAX_DECIMAL_PLACES + 1, 100, SCALE_BITS - 1] {
@@ -780,7 +769,7 @@ mod tests {
         unknown_encoding[3] = 9;
         assert_eq!(
             Shrewd::<f64>::from_bytes(&unknown_encoding).err(),
-            Some(DecodeError::InvalidCompressorType(9))
+            Some(DecodeError::InvalidEncoding(9))
         );
     }
 

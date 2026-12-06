@@ -13,7 +13,7 @@ pub enum DecodeError {
     InvalidDataSize(u8),
     /// The byte that names the encoding held this number, which is not a known encoding. This
     /// also happens when bytes from one encoding are read as another.
-    InvalidCompressorType(u8),
+    InvalidEncoding(u8),
     /// The input ended before all of the encoded data was read.
     UnexpectedEOF,
     /// The first byte held this format version, which this release cannot read. The bytes were
@@ -41,7 +41,7 @@ impl fmt::Display for DecodeError {
             Self::InvalidDataSize(size) => {
                 write!(f, "invalid value width {size}; expected 1, 2, 4 or 8")
             }
-            Self::InvalidCompressorType(tag) => write!(f, "unknown or unexpected encoding {tag}"),
+            Self::InvalidEncoding(tag) => write!(f, "unknown or unexpected encoding {tag}"),
             Self::UnexpectedEOF => f.write_str("the input ended before the encoded data did"),
             Self::UnsupportedVersion(version) => write!(f, "unsupported format version {version}"),
             Self::InvalidDictionaryIndex(index) => {

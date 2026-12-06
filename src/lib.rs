@@ -39,4 +39,4 @@ mod shrewd;
 
 pub use shrewd::errors::DecodeError;
 pub use shrewd::iter::{DEFAULT_BLOCK_SIZE, Iter};
-pub use shrewd::{CompressorType, Element, Shrewd};
+pub use shrewd::{Element, Encoding, Shrewd};

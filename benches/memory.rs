@@ -95,7 +95,7 @@ fn report<D: Dataset>(len: usize) {
     let pack = measure(|| Shrewd::pack(data.clone()));
     let packed = pack.value;
     assert_eq!(
-        packed.compressor_type().as_str(),
+        packed.encoding().as_str(),
         D::STRATEGY,
         "dataset routed to the wrong strategy (len {len})"
     );

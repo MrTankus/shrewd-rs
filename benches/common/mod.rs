@@ -2,7 +2,7 @@
 //!
 //! Only `Shrewd` is public, so each dataset is shaped to make the router pick one specific
 //! strategy. `packed` asserts that choice, so a routing change fails loudly instead of
-//! silently benchmarking a different compressor.
+//! silently benchmarking a different encoding.
 
 #![allow(dead_code)]
 
@@ -388,7 +388,7 @@ impl Dataset for F64ManyDigits {
 pub fn packed<D: Dataset>(len: usize) -> Shrewd<D::Value> {
     let packed = Shrewd::pack(D::generate(len));
     assert_eq!(
-        packed.compressor_type().as_str(),
+        packed.encoding().as_str(),
         D::STRATEGY,
         "dataset routed to the wrong strategy (len {len})"
     );

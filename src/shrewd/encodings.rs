@@ -3,8 +3,8 @@ use super::errors::DecodeError;
 use super::lookup::{MAX_VALUES, ValueIndex};
 use super::sizes::{DataSize, HyperLogLog, IndexSize};
 use super::{
-    Compressor, CompressorType, ConstantCompressor, DictionaryCompressor, IntCompressor,
-    OffsetCompressor, SizeCompressor,
+    ConstantEncoding, Container, DictionaryEncoding, Encoding, IntContainer, OffsetEncoding,
+    SizeEncoding,
 };
 use std::cmp::max;
 use std::mem::{size_of, size_of_val};
@@ -16,9 +16,9 @@ pub(crate) const FORMAT_VERSION: u8 = 1;
 const HEADER_SIZE: usize = 2;
 const LEN_SIZE: usize = size_of::<u64>();
 
-fn write_header(out: &mut Vec<u8>, compressor_type: CompressorType) {
+fn write_header(out: &mut Vec<u8>, encoding: Encoding) {
     out.push(FORMAT_VERSION);
-    out.push(compressor_type as u8);
+    out.push(encoding as u8);
 }
 
 /// Lengths are always written as 8 bytes, so the layout is the same on 32-bit and 64-bit systems.
@@ -28,7 +28,7 @@ fn write_len(out: &mut Vec<u8>, len: usize) {
 
 /// The encoding byte that marks `f64` values. It is followed by the scale byte, then the
 /// encoding byte and contents of the integers the values were turned into. It is not a
-/// [`CompressorType`], so readers older than `f64` support reject it as an unknown encoding.
+/// [`Encoding`], so readers older than `f64` support reject it as an unknown encoding.
 pub(crate) const F64_TAG: u8 = 5;
 
 /// Scale byte for `f64` values stored as their bit patterns.
@@ -41,92 +41,93 @@ fn read_version(reader: &mut Reader) -> Result<(), DecodeError> {
     }
 }
 
-fn read_header(reader: &mut Reader) -> Result<CompressorType, DecodeError> {
+fn read_header(reader: &mut Reader) -> Result<Encoding, DecodeError> {
     read_version(reader)?;
     match reader.read_u8()? {
         F64_TAG => Err(DecodeError::WrongValueType {
             expected: "i64",
             found: "f64",
         }),
-        tag => CompressorType::from_tag(tag),
+        tag => Encoding::from_tag(tag),
     }
 }
 
-fn expect_header(reader: &mut Reader, expected: CompressorType) -> Result<(), DecodeError> {
+fn expect_header(reader: &mut Reader, expected: Encoding) -> Result<(), DecodeError> {
     match read_header(reader)? as u8 {
         tag if tag == expected as u8 => Ok(()),
-        other => Err(DecodeError::InvalidCompressorType(other)),
+        other => Err(DecodeError::InvalidEncoding(other)),
     }
 }
 
-/// What each of the four encodings provides besides [`Compressor`]: its contents in the byte
-/// format without the header, so the header is written in one place, and a decode loop that
-/// turns each value into the caller's type as it writes it.
-pub(crate) trait Encoding: Sized {
-    const TYPE: CompressorType;
+/// How one encoding lays out its contents in the byte format, and reads its values back. It
+/// covers only that encoding's part of the bytes: the version, the value-type marker and the
+/// encoding header are written in one place, outside it. Implemented by the four encodings,
+/// besides [`Container`].
+///
+/// The decode loop turns each value into the caller's type as it writes it.
+pub(crate) trait Format: Sized {
+    const TYPE: Encoding;
 
     /// The number of bytes `write_contents` writes.
     fn contents_len(&self) -> usize;
     fn write_contents(&self, out: &mut Vec<u8>);
     fn read_contents(reader: &mut Reader<'_>) -> Result<Self, DecodeError>;
 
-    /// Decodes like [`Compressor::decode_into`], passing every value through `f`. For `i64`,
+    /// Decodes like [`Container::decode_into`], passing every value through `f`. For `i64`,
     /// `f` is the identity and compiles to the plain loop.
     fn decode_map_into<T: Copy>(&self, start: usize, out: &mut [T], f: impl Fn(i64) -> T) -> usize;
 }
 
 /// The bytes of one encoding on its own: the header, then its contents.
-fn encode_alone<E: Encoding>(encoding: &E) -> Vec<u8> {
+fn encode_alone<E: Format>(encoding: &E) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_SIZE + encoding.contents_len());
     write_header(&mut out, E::TYPE);
     encoding.write_contents(&mut out);
     out
 }
 
-fn decode_alone<E: Encoding>(data: &[u8]) -> Result<E, DecodeError> {
+fn decode_alone<E: Format>(data: &[u8]) -> Result<E, DecodeError> {
     let mut reader = Reader::new(data);
     expect_header(&mut reader, E::TYPE)?;
     E::read_contents(&mut reader)
 }
 
-impl IntCompressor {
+impl IntContainer {
     /// The number of bytes `write_tagged` writes.
     pub(crate) fn tagged_len(&self) -> usize {
         size_of::<u8>()
             + match self {
-                IntCompressor::Size(c) => c.contents_len(),
-                IntCompressor::Offset(c) => c.contents_len(),
-                IntCompressor::Dictionary(c) => c.contents_len(),
-                IntCompressor::Constant(c) => c.contents_len(),
+                IntContainer::Size(c) => c.contents_len(),
+                IntContainer::Offset(c) => c.contents_len(),
+                IntContainer::Dictionary(c) => c.contents_len(),
+                IntContainer::Constant(c) => c.contents_len(),
             }
     }
 
     /// Writes the encoding byte, then the encoding's contents.
     pub(crate) fn write_tagged(&self, out: &mut Vec<u8>) {
-        out.push(self.compressor_type() as u8);
+        out.push(self.encoding() as u8);
         match self {
-            IntCompressor::Size(c) => c.write_contents(out),
-            IntCompressor::Offset(c) => c.write_contents(out),
-            IntCompressor::Dictionary(c) => c.write_contents(out),
-            IntCompressor::Constant(c) => c.write_contents(out),
+            IntContainer::Size(c) => c.write_contents(out),
+            IntContainer::Offset(c) => c.write_contents(out),
+            IntContainer::Dictionary(c) => c.write_contents(out),
+            IntContainer::Constant(c) => c.write_contents(out),
         }
     }
 
-    /// Reads the contents of an encoding of type `compressor_type`.
+    /// Reads the contents of an encoding of type `encoding`.
     pub(crate) fn read_contents(
-        compressor_type: CompressorType,
+        encoding: Encoding,
         reader: &mut Reader<'_>,
     ) -> Result<Self, DecodeError> {
-        match compressor_type {
-            CompressorType::Size => SizeCompressor::read_contents(reader).map(IntCompressor::Size),
-            CompressorType::Offset => {
-                OffsetCompressor::read_contents(reader).map(IntCompressor::Offset)
+        match encoding {
+            Encoding::Size => SizeEncoding::read_contents(reader).map(IntContainer::Size),
+            Encoding::Offset => OffsetEncoding::read_contents(reader).map(IntContainer::Offset),
+            Encoding::Dictionary => {
+                DictionaryEncoding::read_contents(reader).map(IntContainer::Dictionary)
             }
-            CompressorType::Dictionary => {
-                DictionaryCompressor::read_contents(reader).map(IntCompressor::Dictionary)
-            }
-            CompressorType::Constant => {
-                ConstantCompressor::read_contents(reader).map(IntCompressor::Constant)
+            Encoding::Constant => {
+                ConstantEncoding::read_contents(reader).map(IntContainer::Constant)
             }
         }
     }
@@ -140,21 +141,21 @@ impl IntCompressor {
         f: impl Fn(i64) -> T,
     ) -> usize {
         match self {
-            IntCompressor::Size(c) => c.decode_map_into(start, out, f),
-            IntCompressor::Offset(c) => c.decode_map_into(start, out, f),
-            IntCompressor::Dictionary(c) => c.decode_map_into(start, out, f),
-            IntCompressor::Constant(c) => c.decode_map_into(start, out, f),
+            IntContainer::Size(c) => c.decode_map_into(start, out, f),
+            IntContainer::Offset(c) => c.decode_map_into(start, out, f),
+            IntContainer::Dictionary(c) => c.decode_map_into(start, out, f),
+            IntContainer::Constant(c) => c.decode_map_into(start, out, f),
         }
     }
 }
 
 // Chooses the encoding for `i64` values, and forwards every operation to the one it holds.
-impl Compressor for IntCompressor {
+impl Container for IntContainer {
     type Value = i64;
 
     fn pack(mut v: Vec<i64>) -> Self {
         if v.is_empty() {
-            return IntCompressor::Size(SizeCompressor::pack(v));
+            return IntContainer::Size(SizeEncoding::pack(v));
         }
 
         // Pass 1: the minimum and maximum. Written without branches so that it vectorizes.
@@ -163,46 +164,46 @@ impl Compressor for IntCompressor {
             .fold((i64::MAX, i64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
 
         if min_val == max_val {
-            return IntCompressor::Constant(ConstantCompressor::_compress(min_val, v.len()));
+            return IntContainer::Constant(ConstantEncoding::_compress(min_val, v.len()));
         }
 
         let size_width = max(DataSize::calculate(min_val), DataSize::calculate(max_val));
-        let (center, offset_width) = OffsetCompressor::midpoint_and_width(min_val, max_val);
+        let (center, offset_width) = OffsetEncoding::midpoint_and_width(min_val, max_val);
         // An Offset value is never wider than a Size value, so this is the smaller of the two.
         let plain_bytes = v.len() * offset_width as usize;
 
         // Only when a dictionary could be smaller: estimate the distinct count (for values wider
         // than 2 bytes), then give every value its index, stopping once there are too many.
-        if let Some(max_distinct) = DictionaryCompressor::max_useful_distinct(v.len(), offset_width)
+        if let Some(max_distinct) = DictionaryEncoding::max_useful_distinct(v.len(), offset_width)
             && let Some(expected) =
-                DictionaryCompressor::expected_distinct(&v, offset_width, max_distinct)
+                DictionaryEncoding::expected_distinct(&v, offset_width, max_distinct)
             && let Some(lookup) =
-                DictionaryCompressor::replace_with_indices(&mut v, max_distinct, expected)
+                DictionaryEncoding::replace_with_indices(&mut v, max_distinct, expected)
         {
             let index_size = IndexSize::calculate(lookup.len() - 1);
             let dictionary_bytes = v.len() * index_size as usize + lookup.len() * size_of::<i64>();
             if dictionary_bytes < plain_bytes {
-                return IntCompressor::Dictionary(DictionaryCompressor::from_indices(
+                return IntContainer::Dictionary(DictionaryEncoding::from_indices(
                     v, lookup, index_size,
                 ));
             }
-            DictionaryCompressor::restore_values(&mut v, &lookup);
+            DictionaryEncoding::restore_values(&mut v, &lookup);
         }
 
         if offset_width < size_width {
-            IntCompressor::Offset(OffsetCompressor::_compress(v, center, offset_width))
+            IntContainer::Offset(OffsetEncoding::_compress(v, center, offset_width))
         } else {
-            IntCompressor::Size(SizeCompressor::_compress(v, size_width))
+            IntContainer::Size(SizeEncoding::_compress(v, size_width))
         }
     }
 
     #[inline(always)]
     fn get(&self, index: usize) -> Option<i64> {
         match self {
-            IntCompressor::Size(c) => c.get(index),
-            IntCompressor::Offset(c) => c.get(index),
-            IntCompressor::Dictionary(c) => c.get(index),
-            IntCompressor::Constant(c) => c.get(index),
+            IntContainer::Size(c) => c.get(index),
+            IntContainer::Offset(c) => c.get(index),
+            IntContainer::Dictionary(c) => c.get(index),
+            IntContainer::Constant(c) => c.get(index),
         }
     }
 
@@ -210,30 +211,30 @@ impl Compressor for IntCompressor {
     fn memory_size(&self) -> usize {
         // Includes the small stack-overhead variant size of the tracking enum container itself
         match self {
-            IntCompressor::Size(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
-            IntCompressor::Offset(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
-            IntCompressor::Dictionary(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
-            IntCompressor::Constant(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
+            IntContainer::Size(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
+            IntContainer::Offset(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
+            IntContainer::Dictionary(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
+            IntContainer::Constant(c) => c.memory_size() - size_of_val(c) + size_of_val(self),
         }
     }
 
     #[inline]
     fn len(&self) -> usize {
         match self {
-            IntCompressor::Size(c) => c.len(),
-            IntCompressor::Offset(c) => c.len(),
-            IntCompressor::Dictionary(c) => c.len(),
-            IntCompressor::Constant(c) => c.len(),
+            IntContainer::Size(c) => c.len(),
+            IntContainer::Offset(c) => c.len(),
+            IntContainer::Dictionary(c) => c.len(),
+            IntContainer::Constant(c) => c.len(),
         }
     }
 
     #[inline(always)]
-    fn compressor_type(&self) -> CompressorType {
+    fn encoding(&self) -> Encoding {
         match self {
-            IntCompressor::Size(c) => c.compressor_type(),
-            IntCompressor::Offset(c) => c.compressor_type(),
-            IntCompressor::Dictionary(c) => c.compressor_type(),
-            IntCompressor::Constant(c) => c.compressor_type(),
+            IntContainer::Size(c) => c.encoding(),
+            IntContainer::Offset(c) => c.encoding(),
+            IntContainer::Dictionary(c) => c.encoding(),
+            IntContainer::Constant(c) => c.encoding(),
         }
     }
 
@@ -246,8 +247,8 @@ impl Compressor for IntCompressor {
 
     fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(data);
-        let compressor_type = read_header(&mut reader)?;
-        Self::read_contents(compressor_type, &mut reader)
+        let encoding = read_header(&mut reader)?;
+        Self::read_contents(encoding, &mut reader)
     }
 
     fn decode_into(&self, start: usize, out: &mut [i64]) -> usize {
@@ -255,9 +256,9 @@ impl Compressor for IntCompressor {
     }
 }
 
-impl SizeCompressor {
+impl SizeEncoding {
     pub(crate) fn _compress(v: Vec<i64>, data_size: DataSize) -> Self {
-        SizeCompressor {
+        SizeEncoding {
             data: narrow(&v, data_size, 0),
             data_size,
         }
@@ -311,7 +312,7 @@ fn read_value(data: &[u8], width: DataSize, index: usize) -> Option<i64> {
     })
 }
 
-impl Compressor for SizeCompressor {
+impl Container for SizeEncoding {
     type Value = i64;
 
     fn pack(v: Vec<i64>) -> Self {
@@ -343,8 +344,8 @@ impl Compressor for SizeCompressor {
     }
 
     #[inline(always)]
-    fn compressor_type(&self) -> CompressorType {
-        CompressorType::Size
+    fn encoding(&self) -> Encoding {
+        Encoding::Size
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -360,8 +361,8 @@ impl Compressor for SizeCompressor {
     }
 }
 
-impl Encoding for SizeCompressor {
-    const TYPE: CompressorType = CompressorType::Size;
+impl Format for SizeEncoding {
+    const TYPE: Encoding = Encoding::Size;
 
     fn contents_len(&self) -> usize {
         size_of::<u8>() + LEN_SIZE + self.data.len()
@@ -420,7 +421,7 @@ impl Encoding for SizeCompressor {
     }
 }
 
-impl OffsetCompressor {
+impl OffsetEncoding {
     pub(crate) fn midpoint_and_width(min_val: i64, max_val: i64) -> (i64, DataSize) {
         let mid = ((min_val as i128 + max_val as i128 + 1) >> 1) as i64;
         let range = (max_val as i128 - min_val as i128) as u64;
@@ -437,7 +438,7 @@ impl OffsetCompressor {
     }
 
     pub(crate) fn _compress(v: Vec<i64>, center: i64, max_delta_from_center: DataSize) -> Self {
-        OffsetCompressor {
+        OffsetEncoding {
             data: narrow(&v, max_delta_from_center, center),
             data_size: max_delta_from_center,
             center,
@@ -445,12 +446,12 @@ impl OffsetCompressor {
     }
 }
 
-impl Compressor for OffsetCompressor {
+impl Container for OffsetEncoding {
     type Value = i64;
 
     fn pack(v: Vec<i64>) -> Self {
         if v.is_empty() {
-            return OffsetCompressor {
+            return OffsetEncoding {
                 data: vec![],
                 data_size: DataSize::I8,
                 center: 0,
@@ -483,8 +484,8 @@ impl Compressor for OffsetCompressor {
     }
 
     #[inline(always)]
-    fn compressor_type(&self) -> CompressorType {
-        CompressorType::Offset
+    fn encoding(&self) -> Encoding {
+        Encoding::Offset
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -500,8 +501,8 @@ impl Compressor for OffsetCompressor {
     }
 }
 
-impl Encoding for OffsetCompressor {
-    const TYPE: CompressorType = CompressorType::Offset;
+impl Format for OffsetEncoding {
+    const TYPE: Encoding = Encoding::Offset;
 
     fn contents_len(&self) -> usize {
         size_of::<u8>() + LEN_SIZE + DataSize::I64 as usize + self.data.len()
@@ -563,7 +564,7 @@ impl Encoding for OffsetCompressor {
     }
 }
 
-impl DictionaryCompressor {
+impl DictionaryEncoding {
     /// The most distinct values with which a dictionary could still be smaller than storing
     /// `len` values at `offset_width` bytes each, or `None` if no dictionary can be.
     ///
@@ -667,7 +668,7 @@ impl DictionaryCompressor {
         }
         // Free the input before `into_values` may reallocate the table.
         drop(indices);
-        DictionaryCompressor {
+        DictionaryEncoding {
             data,
             unique_values: lookup.into_values(),
             index_size,
@@ -714,7 +715,7 @@ impl DictionaryCompressor {
     }
 }
 
-impl Compressor for DictionaryCompressor {
+impl Container for DictionaryEncoding {
     type Value = i64;
 
     fn pack(v: Vec<i64>) -> Self {
@@ -748,8 +749,8 @@ impl Compressor for DictionaryCompressor {
     }
 
     #[inline(always)]
-    fn compressor_type(&self) -> CompressorType {
-        CompressorType::Dictionary
+    fn encoding(&self) -> Encoding {
+        Encoding::Dictionary
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -765,8 +766,8 @@ impl Compressor for DictionaryCompressor {
     }
 }
 
-impl Encoding for DictionaryCompressor {
-    const TYPE: CompressorType = CompressorType::Dictionary;
+impl Format for DictionaryEncoding {
+    const TYPE: Encoding = Encoding::Dictionary;
 
     fn contents_len(&self) -> usize {
         size_of::<u8>()
@@ -851,7 +852,7 @@ impl Encoding for DictionaryCompressor {
     }
 }
 
-impl ConstantCompressor {
+impl ConstantEncoding {
     fn _compress(value: i64, length: usize) -> Self {
         Self {
             data: value,
@@ -859,7 +860,7 @@ impl ConstantCompressor {
         }
     }
 }
-impl Compressor for ConstantCompressor {
+impl Container for ConstantEncoding {
     type Value = i64;
 
     fn pack(v: Vec<i64>) -> Self {
@@ -881,8 +882,8 @@ impl Compressor for ConstantCompressor {
         self.length
     }
 
-    fn compressor_type(&self) -> CompressorType {
-        CompressorType::Constant
+    fn encoding(&self) -> Encoding {
+        Encoding::Constant
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -898,8 +899,8 @@ impl Compressor for ConstantCompressor {
     }
 }
 
-impl Encoding for ConstantCompressor {
-    const TYPE: CompressorType = CompressorType::Constant;
+impl Format for ConstantEncoding {
+    const TYPE: Encoding = Encoding::Constant;
 
     fn contents_len(&self) -> usize {
         LEN_SIZE + size_of::<i64>()
@@ -949,65 +950,65 @@ mod tests {
     }
 
     #[test]
-    fn test_size_compressor_basic_fields() {
+    fn test_size_encoding_basic_fields() {
         let (random_i8s, random_i16s, random_i32s, random_i64s) = generate_random_vecs(1000);
 
-        let compressor = SizeCompressor::pack(random_i8s.clone());
-        assert_eq!(compressor.data_size, DataSize::I8);
-        assert_eq!(compressor.len(), random_i8s.len());
+        let encoding = SizeEncoding::pack(random_i8s.clone());
+        assert_eq!(encoding.data_size, DataSize::I8);
+        assert_eq!(encoding.len(), random_i8s.len());
         assert_eq!(
-            compressor.memory_size(),
-            size_of_val(&compressor) + (random_i8s.len() * DataSize::I8 as usize)
+            encoding.memory_size(),
+            size_of_val(&encoding) + (random_i8s.len() * DataSize::I8 as usize)
         );
 
-        let compressor = SizeCompressor::pack(random_i16s.clone());
-        assert_eq!(compressor.data_size, DataSize::I16);
-        assert_eq!(compressor.len(), random_i16s.len());
+        let encoding = SizeEncoding::pack(random_i16s.clone());
+        assert_eq!(encoding.data_size, DataSize::I16);
+        assert_eq!(encoding.len(), random_i16s.len());
         assert_eq!(
-            compressor.memory_size(),
-            size_of_val(&compressor) + (random_i16s.len() * DataSize::I16 as usize)
+            encoding.memory_size(),
+            size_of_val(&encoding) + (random_i16s.len() * DataSize::I16 as usize)
         );
 
-        let compressor = SizeCompressor::pack(random_i32s.clone());
-        assert_eq!(compressor.data_size, DataSize::I32);
-        assert_eq!(compressor.len(), random_i32s.len());
+        let encoding = SizeEncoding::pack(random_i32s.clone());
+        assert_eq!(encoding.data_size, DataSize::I32);
+        assert_eq!(encoding.len(), random_i32s.len());
         assert_eq!(
-            compressor.memory_size(),
-            size_of_val(&compressor) + (random_i32s.len() * DataSize::I32 as usize)
+            encoding.memory_size(),
+            size_of_val(&encoding) + (random_i32s.len() * DataSize::I32 as usize)
         );
 
-        let compressor = SizeCompressor::pack(random_i64s.clone());
-        assert_eq!(compressor.data_size, DataSize::I64);
-        assert_eq!(compressor.len(), random_i64s.len());
+        let encoding = SizeEncoding::pack(random_i64s.clone());
+        assert_eq!(encoding.data_size, DataSize::I64);
+        assert_eq!(encoding.len(), random_i64s.len());
         assert_eq!(
-            compressor.memory_size(),
-            size_of_val(&compressor) + (random_i64s.len() * DataSize::I64 as usize)
+            encoding.memory_size(),
+            size_of_val(&encoding) + (random_i64s.len() * DataSize::I64 as usize)
         );
     }
 
     #[test]
-    fn test_offset_compressor_basic_fields() {
+    fn test_offset_encoding_basic_fields() {
         let (random_i8s, random_i16s, random_i32s, random_i64s) = generate_random_vecs(10);
 
-        let compressor = OffsetCompressor::pack(random_i8s.clone());
+        let encoding = OffsetEncoding::pack(random_i8s.clone());
         println!("i8 vec: {:?}", random_i8s);
-        assert_eq!(compressor.data_size, DataSize::I8);
-        assert_eq!(compressor.len(), random_i8s.len());
+        assert_eq!(encoding.data_size, DataSize::I8);
+        assert_eq!(encoding.len(), random_i8s.len());
 
-        let compressor = OffsetCompressor::pack(random_i16s.clone());
+        let encoding = OffsetEncoding::pack(random_i16s.clone());
         println!("i16 vec: {:?}", random_i16s);
-        assert_eq!(compressor.data_size, DataSize::I16);
-        assert_eq!(compressor.len(), random_i16s.len());
+        assert_eq!(encoding.data_size, DataSize::I16);
+        assert_eq!(encoding.len(), random_i16s.len());
 
-        let compressor = OffsetCompressor::pack(random_i32s.clone());
+        let encoding = OffsetEncoding::pack(random_i32s.clone());
         println!("i32 vec: {:?}", random_i32s);
-        assert_eq!(compressor.data_size, DataSize::I32);
-        assert_eq!(compressor.len(), random_i32s.len());
+        assert_eq!(encoding.data_size, DataSize::I32);
+        assert_eq!(encoding.len(), random_i32s.len());
 
-        let compressor = OffsetCompressor::pack(random_i64s.clone());
+        let encoding = OffsetEncoding::pack(random_i64s.clone());
         println!("i64 vec: {:?}", random_i64s);
-        assert_eq!(compressor.data_size, DataSize::I64);
-        assert_eq!(compressor.len(), random_i64s.len());
+        assert_eq!(encoding.data_size, DataSize::I64);
+        assert_eq!(encoding.len(), random_i64s.len());
     }
 
     #[test]
@@ -1026,47 +1027,47 @@ mod tests {
             i64::MAX,
             i64::MAX,
         ];
-        let compressor = DictionaryCompressor::pack(data.clone());
-        assert_eq!(compressor.index_size, IndexSize::U8); // the number of unique values is of size i8 (specifically - 2 in this case)
-        assert_eq!(compressor.unique_values.len(), 2);
+        let encoding = DictionaryEncoding::pack(data.clone());
+        assert_eq!(encoding.index_size, IndexSize::U8); // the number of unique values is of size i8 (specifically - 2 in this case)
+        assert_eq!(encoding.unique_values.len(), 2);
         assert_eq!(
-            IndexSize::calculate(compressor.unique_values.len() - 1),
-            compressor.index_size
+            IndexSize::calculate(encoding.unique_values.len() - 1),
+            encoding.index_size
         ); // validating the above statement
-        assert_eq!(compressor.len(), data.len())
+        assert_eq!(encoding.len(), data.len())
     }
 
     #[test]
-    fn test_size_compressor_memory_footprint() {
+    fn test_size_encoding_memory_footprint() {
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let uncompressed_data_memory_footprint =
             size_of_val(&data) + (data.len() * DataSize::I64 as usize);
-        let compressor = SizeCompressor::pack(data.clone());
-        let compressed_data_memory_footprint = compressor.memory_size();
+        let encoding = SizeEncoding::pack(data.clone());
+        let compressed_data_memory_footprint = encoding.memory_size();
         println!("data size (stack + heap): {compressed_data_memory_footprint}");
         assert_eq!(
             compressed_data_memory_footprint,
-            size_of::<SizeCompressor>() + data.len() * (DataSize::I8 as usize)
+            size_of::<SizeEncoding>() + data.len() * (DataSize::I8 as usize)
         );
         assert!(compressed_data_memory_footprint < uncompressed_data_memory_footprint);
     }
 
     #[test]
-    fn test_offset_compressor_memory_footprint() {
+    fn test_offset_encoding_memory_footprint() {
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let uncompressed_data_memory_footprint =
             size_of_val(&data) + (data.len() * DataSize::I64 as usize);
-        let compressor = OffsetCompressor::pack(data.clone());
-        let compressed_data_memory_footprint = compressor.memory_size();
+        let encoding = OffsetEncoding::pack(data.clone());
+        let compressed_data_memory_footprint = encoding.memory_size();
         assert_eq!(
             compressed_data_memory_footprint,
-            size_of::<OffsetCompressor>() + 10
+            size_of::<OffsetEncoding>() + 10
         );
         assert!(compressed_data_memory_footprint < uncompressed_data_memory_footprint);
     }
 
     #[test]
-    fn test_dictionary_compressor_memory_footprint() {
+    fn test_dictionary_encoding_memory_footprint() {
         let data = vec![
             i64::MIN,
             i64::MAX,
@@ -1081,60 +1082,60 @@ mod tests {
             i64::MAX,
             i64::MAX,
         ];
-        let compressor = DictionaryCompressor::pack(data.clone());
-        let compressed_data_memory_footprint = compressor.memory_size();
+        let encoding = DictionaryEncoding::pack(data.clone());
+        let compressed_data_memory_footprint = encoding.memory_size();
         assert_eq!(
             compressed_data_memory_footprint,
-            size_of::<DictionaryCompressor>() + 12 + 2 * DataSize::I64 as usize
+            size_of::<DictionaryEncoding>() + 12 + 2 * DataSize::I64 as usize
         );
         let uncompressed_data_memory_footprint = data.len() * DataSize::I64 as usize;
         assert!(compressed_data_memory_footprint < uncompressed_data_memory_footprint);
     }
 
     #[test]
-    fn test_compressor_get() {
+    fn test_encoding_get() {
         let (random_i8s, random_i16s, random_i32s, random_i64s) = generate_random_vecs(2000);
 
-        let i8s_size_compressor = SizeCompressor::pack(random_i8s.clone());
-        let i8s_offset_compressor = OffsetCompressor::pack(random_i8s.clone());
-        let i8s_dictionary_compressor = DictionaryCompressor::pack(random_i8s.clone());
+        let i8s_size = SizeEncoding::pack(random_i8s.clone());
+        let i8s_offset = OffsetEncoding::pack(random_i8s.clone());
+        let i8s_dictionary = DictionaryEncoding::pack(random_i8s.clone());
         for (index, value) in random_i8s.into_iter().enumerate() {
-            assert_eq!(i8s_size_compressor.get(index), Some(value));
-            assert_eq!(i8s_offset_compressor.get(index), Some(value));
-            assert_eq!(i8s_dictionary_compressor.get(index), Some(value));
+            assert_eq!(i8s_size.get(index), Some(value));
+            assert_eq!(i8s_offset.get(index), Some(value));
+            assert_eq!(i8s_dictionary.get(index), Some(value));
         }
 
-        let i16s_size_compressor = SizeCompressor::pack(random_i16s.clone());
-        let i16s_offset_compressor = OffsetCompressor::pack(random_i16s.clone());
-        let i16s_dictionary_compressor = DictionaryCompressor::pack(random_i16s.clone());
+        let i16s_size = SizeEncoding::pack(random_i16s.clone());
+        let i16s_offset = OffsetEncoding::pack(random_i16s.clone());
+        let i16s_dictionary = DictionaryEncoding::pack(random_i16s.clone());
         for (index, value) in random_i16s.into_iter().enumerate() {
-            assert_eq!(i16s_size_compressor.get(index), Some(value));
-            assert_eq!(i16s_offset_compressor.get(index), Some(value));
-            assert_eq!(i16s_dictionary_compressor.get(index), Some(value));
+            assert_eq!(i16s_size.get(index), Some(value));
+            assert_eq!(i16s_offset.get(index), Some(value));
+            assert_eq!(i16s_dictionary.get(index), Some(value));
         }
 
-        let i32s_size_compressor = SizeCompressor::pack(random_i32s.clone());
-        let i32s_offset_compressor = OffsetCompressor::pack(random_i32s.clone());
-        let i32s_dictionary_compressor = DictionaryCompressor::pack(random_i32s.clone());
+        let i32s_size = SizeEncoding::pack(random_i32s.clone());
+        let i32s_offset = OffsetEncoding::pack(random_i32s.clone());
+        let i32s_dictionary = DictionaryEncoding::pack(random_i32s.clone());
         for (index, value) in random_i32s.into_iter().enumerate() {
-            assert_eq!(i32s_size_compressor.get(index), Some(value));
-            assert_eq!(i32s_offset_compressor.get(index), Some(value));
-            assert_eq!(i32s_dictionary_compressor.get(index), Some(value));
+            assert_eq!(i32s_size.get(index), Some(value));
+            assert_eq!(i32s_offset.get(index), Some(value));
+            assert_eq!(i32s_dictionary.get(index), Some(value));
         }
 
-        let i64s_size_compressor = SizeCompressor::pack(random_i64s.clone());
-        let i64s_offset_compressor = OffsetCompressor::pack(random_i64s.clone());
-        let i64s_dictionary_compressor = DictionaryCompressor::pack(random_i64s.clone());
+        let i64s_size = SizeEncoding::pack(random_i64s.clone());
+        let i64s_offset = OffsetEncoding::pack(random_i64s.clone());
+        let i64s_dictionary = DictionaryEncoding::pack(random_i64s.clone());
         for (index, value) in random_i64s.into_iter().enumerate() {
-            assert_eq!(i64s_size_compressor.get(index), Some(value));
-            assert_eq!(i64s_offset_compressor.get(index), Some(value));
-            assert_eq!(i64s_dictionary_compressor.get(index), Some(value));
+            assert_eq!(i64s_size.get(index), Some(value));
+            assert_eq!(i64s_offset.get(index), Some(value));
+            assert_eq!(i64s_dictionary.get(index), Some(value));
         }
     }
 
     #[test]
     fn test_compressed_vector_with_data_for_dictionary_compression() {
-        let data_for_dictionary_compressor: Vec<i64> = vec![
+        let data_for_dictionary: Vec<i64> = vec![
             i32::MIN as i64,
             i32::MIN as i64,
             i32::MIN as i64,
@@ -1144,21 +1145,21 @@ mod tests {
             i32::MAX as i64,
             i32::MAX as i64,
         ];
-        let compressed_vec = Shrewd::pack(data_for_dictionary_compressor.clone());
+        let compressed_vec = Shrewd::pack(data_for_dictionary.clone());
 
         assert!(
-            matches!(compressed_vec.0, IntCompressor::Dictionary(_)),
-            "Expected Dictionary compressor, but a different strategy was chosen!"
+            matches!(compressed_vec.0, IntContainer::Dictionary(_)),
+            "Expected Dictionary encoding, but a different strategy was chosen!"
         );
 
-        for (index, &value) in data_for_dictionary_compressor.iter().enumerate() {
+        for (index, &value) in data_for_dictionary.iter().enumerate() {
             assert_eq!(compressed_vec.get(index), Some(value));
         }
     }
 
     #[test]
     fn test_compressed_vector_with_data_for_offset_compression() {
-        let data_for_offset_compressor: Vec<i64> = vec![
+        let data_for_offset: Vec<i64> = vec![
             i64::MAX - 1,
             i64::MAX - 2,
             i64::MAX - 3,
@@ -1169,14 +1170,14 @@ mod tests {
             i64::MAX - 8,
             i64::MAX - 9,
         ];
-        let compressed_vec = Shrewd::pack(data_for_offset_compressor.clone());
+        let compressed_vec = Shrewd::pack(data_for_offset.clone());
 
         assert!(
-            matches!(compressed_vec.0, IntCompressor::Offset(_)),
-            "Expected Offset compressor, but a different strategy was chosen!"
+            matches!(compressed_vec.0, IntContainer::Offset(_)),
+            "Expected Offset encoding, but a different strategy was chosen!"
         );
 
-        for (index, &value) in data_for_offset_compressor.iter().enumerate() {
+        for (index, &value) in data_for_offset.iter().enumerate() {
             assert_eq!(compressed_vec.get(index), Some(value));
         }
     }
@@ -1188,8 +1189,8 @@ mod tests {
         let compressed_vec = Shrewd::pack(data_for_size_compression.clone());
 
         assert!(
-            matches!(compressed_vec.0, IntCompressor::Size(_)),
-            "Expected Size compressor, but a different strategy was chosen!"
+            matches!(compressed_vec.0, IntContainer::Size(_)),
+            "Expected Size encoding, but a different strategy was chosen!"
         );
 
         for (index, &value) in data_for_size_compression.iter().enumerate() {
@@ -1214,7 +1215,7 @@ mod tests {
         ];
         for (min_val, max_val, mid, width) in cases {
             assert_eq!(
-                OffsetCompressor::midpoint_and_width(min_val, max_val),
+                OffsetEncoding::midpoint_and_width(min_val, max_val),
                 (mid, width),
                 "min={min_val} max={max_val}"
             );
@@ -1222,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn test_offset_compressor_round_trip_at_width_boundaries() {
+    fn test_offset_encoding_round_trip_at_width_boundaries() {
         let bases = [i64::MIN, -1_000_000_007, -1, 0, 1, 1_000_000_007, i64::MAX];
         let cases = [
             (u8::MAX as u64, DataSize::I8),
@@ -1247,11 +1248,11 @@ mod tests {
                     min_val.wrapping_add((range / 2) as i64),
                     max_val,
                 ];
-                let compressor = OffsetCompressor::pack(data.clone());
-                assert_eq!(compressor.data_size, width, "min={min_val} max={max_val}");
+                let encoding = OffsetEncoding::pack(data.clone());
+                assert_eq!(encoding.data_size, width, "min={min_val} max={max_val}");
                 for (index, &value) in data.iter().enumerate() {
                     assert_eq!(
-                        compressor.get(index),
+                        encoding.get(index),
                         Some(value),
                         "min={min_val} max={max_val}"
                     );
@@ -1260,18 +1261,18 @@ mod tests {
         }
 
         let data = vec![i64::MIN, i64::MAX, 0, -1, 1];
-        let compressor = OffsetCompressor::pack(data.clone());
-        assert_eq!(compressor.data_size, DataSize::I64);
+        let encoding = OffsetEncoding::pack(data.clone());
+        assert_eq!(encoding.data_size, DataSize::I64);
         for (index, &value) in data.iter().enumerate() {
-            assert_eq!(compressor.get(index), Some(value));
+            assert_eq!(encoding.get(index), Some(value));
         }
 
         let data = vec![-42; 100];
-        let compressor = OffsetCompressor::pack(data.clone());
-        assert_eq!(compressor.data_size, DataSize::I8);
-        assert_eq!(compressor.len(), data.len());
+        let encoding = OffsetEncoding::pack(data.clone());
+        assert_eq!(encoding.data_size, DataSize::I8);
+        assert_eq!(encoding.len(), data.len());
         for (index, &value) in data.iter().enumerate() {
-            assert_eq!(compressor.get(index), Some(value));
+            assert_eq!(encoding.get(index), Some(value));
         }
     }
 
@@ -1283,9 +1284,9 @@ mod tests {
         data.push(250);
         let compressed_vec = Shrewd::pack(data.clone());
         assert!(
-            matches!(compressed_vec.0, IntCompressor::Offset(_)),
-            "Expected Offset compressor, but got {}",
-            compressed_vec.compressor_type().as_str()
+            matches!(compressed_vec.0, IntContainer::Offset(_)),
+            "Expected Offset encoding, but got {}",
+            compressed_vec.encoding().as_str()
         );
         assert_eq!(
             compressed_vec.memory_size(),
@@ -1308,38 +1309,38 @@ mod tests {
         }
     }
 
-    impl IntoShrewd for SizeCompressor {
+    impl IntoShrewd for SizeEncoding {
         fn into_shrewd(self) -> Shrewd {
-            Shrewd(IntCompressor::Size(self))
+            Shrewd(IntContainer::Size(self))
         }
     }
 
-    impl IntoShrewd for OffsetCompressor {
+    impl IntoShrewd for OffsetEncoding {
         fn into_shrewd(self) -> Shrewd {
-            Shrewd(IntCompressor::Offset(self))
+            Shrewd(IntContainer::Offset(self))
         }
     }
 
-    impl IntoShrewd for DictionaryCompressor {
+    impl IntoShrewd for DictionaryEncoding {
         fn into_shrewd(self) -> Shrewd {
-            Shrewd(IntCompressor::Dictionary(self))
+            Shrewd(IntContainer::Dictionary(self))
         }
     }
 
-    impl IntoShrewd for ConstantCompressor {
+    impl IntoShrewd for ConstantEncoding {
         fn into_shrewd(self) -> Shrewd {
-            Shrewd(IntCompressor::Constant(self))
+            Shrewd(IntContainer::Constant(self))
         }
     }
 
-    /// Encodes `compressor`, decodes the bytes, and checks the copy holds exactly `data`
+    /// Encodes `encoding`, decodes the bytes, and checks the copy holds exactly `data`
     /// and re-encodes to the same bytes.
-    fn assert_round_trip<C: Compressor<Value = i64> + IntoShrewd>(
-        compressor: C,
+    fn assert_round_trip<C: Container<Value = i64> + IntoShrewd>(
+        encoding: C,
         data: &[i64],
         label: &str,
     ) {
-        let bytes = compressor.to_bytes();
+        let bytes = encoding.to_bytes();
         let decoded = C::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.len(), data.len(), "{label}: length");
         for (index, &value) in data.iter().enumerate() {
@@ -1352,7 +1353,7 @@ mod tests {
     }
 
     #[test]
-    fn test_size_compressor_round_trip() {
+    fn test_size_encoding_round_trip() {
         let cases: [(Vec<i64>, DataSize); 5] = [
             (vec![], DataSize::I8),
             (vec![i8::MIN as i64, -1, 0, 1, i8::MAX as i64], DataSize::I8),
@@ -1370,14 +1371,14 @@ mod tests {
             ),
         ];
         for (data, width) in cases {
-            let compressor = SizeCompressor::pack(data.clone());
-            assert_eq!(compressor.data_size, width, "{data:?}");
-            assert_round_trip(compressor, &data, &format!("Size {width:?}"));
+            let encoding = SizeEncoding::pack(data.clone());
+            assert_eq!(encoding.data_size, width, "{data:?}");
+            assert_round_trip(encoding, &data, &format!("Size {width:?}"));
         }
     }
 
     #[test]
-    fn test_offset_compressor_round_trip() {
+    fn test_offset_encoding_round_trip() {
         let cases: [(Vec<i64>, DataSize); 5] = [
             (vec![], DataSize::I8),
             (vec![1000, 1001, 1100, 1255], DataSize::I8),
@@ -1392,14 +1393,14 @@ mod tests {
             (vec![i64::MIN, 0, i64::MAX, -1], DataSize::I64),
         ];
         for (data, width) in cases {
-            let compressor = OffsetCompressor::pack(data.clone());
-            assert_eq!(compressor.data_size, width, "{data:?}");
-            assert_round_trip(compressor, &data, &format!("Offset {width:?}"));
+            let encoding = OffsetEncoding::pack(data.clone());
+            assert_eq!(encoding.data_size, width, "{data:?}");
+            assert_round_trip(encoding, &data, &format!("Offset {width:?}"));
         }
     }
 
     #[test]
-    fn test_dictionary_compressor_round_trip() {
+    fn test_dictionary_encoding_round_trip() {
         let cases: [(Vec<i64>, IndexSize); 4] = [
             (vec![], IndexSize::U8),
             (vec![7, 7, -7, i64::MAX, i64::MIN, 7], IndexSize::U8),
@@ -1407,14 +1408,14 @@ mod tests {
             ((0..70_000).map(|x| x * 3).collect(), IndexSize::U32),
         ];
         for (data, width) in cases {
-            let compressor = DictionaryCompressor::pack(data.clone());
-            assert_eq!(compressor.index_size, width, "{data:?}");
-            assert_round_trip(compressor, &data, &format!("Dictionary {width:?}"));
+            let encoding = DictionaryEncoding::pack(data.clone());
+            assert_eq!(encoding.index_size, width, "{data:?}");
+            assert_round_trip(encoding, &data, &format!("Dictionary {width:?}"));
         }
     }
 
     #[test]
-    fn test_constant_compressor_round_trip() {
+    fn test_constant_encoding_round_trip() {
         // Lengths around the iterator's block size, so reads cross block boundaries.
         let lens = [
             1,
@@ -1428,9 +1429,9 @@ mod tests {
         for value in [0, 7, -1, i64::MIN, i64::MAX] {
             for len in lens {
                 let data = vec![value; len];
-                let compressor = ConstantCompressor::pack(data.clone());
-                assert_eq!(compressor.len(), len);
-                assert_round_trip(compressor, &data, &format!("Constant {value} x {len}"));
+                let encoding = ConstantEncoding::pack(data.clone());
+                assert_eq!(encoding.len(), len);
+                assert_round_trip(encoding, &data, &format!("Constant {value} x {len}"));
             }
         }
     }
@@ -1439,7 +1440,7 @@ mod tests {
     fn test_constant_uses_no_heap_memory() {
         for len in [1, 1000, 1_000_000] {
             let packed = Shrewd::pack(vec![-42; len]);
-            assert!(matches!(packed.0, IntCompressor::Constant(_)), "len {len}");
+            assert!(matches!(packed.0, IntContainer::Constant(_)), "len {len}");
             assert_eq!(packed.memory_size(), size_of::<Shrewd>(), "len {len}");
             assert_eq!(
                 packed.to_bytes().len(),
@@ -1452,12 +1453,12 @@ mod tests {
     /// reading such a vector must still work without allocating or panicking.
     #[test]
     fn test_constant_accepts_any_length() {
-        let mut bytes = ConstantCompressor::pack(vec![5; 3]).to_bytes();
+        let mut bytes = ConstantEncoding::pack(vec![5; 3]).to_bytes();
         let huge = usize::MAX;
         bytes[HEADER_SIZE..HEADER_SIZE + LEN_SIZE].copy_from_slice(&(huge as u64).to_le_bytes());
 
         let packed = Shrewd::<i64>::from_bytes(&bytes).unwrap();
-        assert_eq!(packed.compressor_type(), CompressorType::Constant);
+        assert_eq!(packed.encoding(), Encoding::Constant);
         assert_eq!(packed.len(), huge);
         assert_eq!(packed.get(0), Some(5));
         assert_eq!(packed.get(huge - 1), Some(5));
@@ -1479,17 +1480,15 @@ mod tests {
 
     /// `decode_into` must return exactly what `get` returns, for starts inside, at and past the
     /// end, and for buffers shorter and longer than what remains, without writing past `n`.
-    fn assert_decode_into_matches_get<C: Compressor<Value = i64>>(compressor: &C, label: &str) {
+    fn assert_decode_into_matches_get<C: Container<Value = i64>>(encoding: &C, label: &str) {
         // Pre-fills the buffer; any value that never appears in the test data works.
         const UNTOUCHED: i64 = 7_777_777;
-        let len = compressor.len();
-        let expected: Vec<i64> = (0..len)
-            .map(|index| compressor.get(index).unwrap())
-            .collect();
+        let len = encoding.len();
+        let expected: Vec<i64> = (0..len).map(|index| encoding.get(index).unwrap()).collect();
         for start in [0, 1, len / 2, len.saturating_sub(1), len, len + 1] {
             for buffer_len in [0, 1, 7, 64, len + 1] {
                 let mut out = vec![UNTOUCHED; buffer_len];
-                let n = compressor.decode_into(start, &mut out);
+                let n = encoding.decode_into(start, &mut out);
                 assert_eq!(
                     n,
                     buffer_len.min(len.saturating_sub(start)),
@@ -1517,55 +1516,51 @@ mod tests {
 
     /// `iter` (through `next` and through `fold`) must yield exactly what `get`
     /// returns, report an exact length while being consumed, and stay exhausted at the end.
-    fn assert_iter_matches_get(compressor: &Shrewd, label: &str) {
-        let expected: Vec<i64> = (0..compressor.len())
-            .map(|index| compressor.get(index).unwrap())
+    fn assert_iter_matches_get(packed: &Shrewd, label: &str) {
+        let expected: Vec<i64> = (0..packed.len())
+            .map(|index| packed.get(index).unwrap())
             .collect();
+        assert_eq!(packed.iter().collect::<Vec<_>>(), expected, "{label}: next");
         assert_eq!(
-            compressor.iter().collect::<Vec<_>>(),
-            expected,
-            "{label}: next"
-        );
-        assert_eq!(
-            compressor.iter().fold(Vec::new(), push),
+            packed.iter().fold(Vec::new(), push),
             expected,
             "{label}: fold"
         );
-        assert_eq!(compressor.iter().count(), expected.len(), "{label}: count");
+        assert_eq!(packed.iter().count(), expected.len(), "{label}: count");
         assert_eq!(
-            compressor.iter_buffered::<1>().collect::<Vec<_>>(),
+            packed.iter_buffered::<1>().collect::<Vec<_>>(),
             expected,
             "{label}: next, block 1"
         );
         assert_eq!(
-            compressor.iter_buffered::<1>().fold(Vec::new(), push),
+            packed.iter_buffered::<1>().fold(Vec::new(), push),
             expected,
             "{label}: fold, block 1"
         );
         assert_eq!(
-            compressor.iter_buffered::<1024>().collect::<Vec<_>>(),
+            packed.iter_buffered::<1024>().collect::<Vec<_>>(),
             expected,
             "{label}: next, block 1024"
         );
         assert_eq!(
-            compressor.iter_buffered::<1024>().fold(Vec::new(), push),
+            packed.iter_buffered::<1024>().fold(Vec::new(), push),
             expected,
             "{label}: fold, block 1024"
         );
         assert_eq!(
-            compressor.iter_buffered::<1024>().len(),
+            packed.iter_buffered::<1024>().len(),
             expected.len(),
             "{label}: len, block 1024"
         );
         // `sum` would panic on overflow in debug builds, and the test data includes i64::MAX.
         let wrapping_sum = |sum: i64, value: i64| sum.wrapping_add(value);
         assert_eq!(
-            compressor.iter().fold(0, wrapping_sum),
+            packed.iter().fold(0, wrapping_sum),
             expected.iter().copied().fold(0, wrapping_sum),
             "{label}: sum"
         );
 
-        let mut iter = compressor.iter();
+        let mut iter = packed.iter();
         for consumed in 0..expected.len() {
             assert_eq!(
                 iter.len(),
@@ -1580,7 +1575,7 @@ mod tests {
 
         // `fold` after some `next` calls must first hand out what is left in the buffer.
         for taken in [1, 3, BLOCK_SIZE - 1, BLOCK_SIZE, BLOCK_SIZE + 1] {
-            let mut iter = compressor.iter();
+            let mut iter = packed.iter();
             let mut values: Vec<i64> = iter.by_ref().take(taken).collect();
             values = iter.fold(values, push);
             assert_eq!(values, expected, "{label}: fold after {taken} next calls");
@@ -1598,20 +1593,16 @@ mod tests {
             2 * BLOCK_SIZE + 1,
         ] {
             let data: Vec<i64> = (0..len as i64).map(|x| x * 7 - 100).collect();
-            let compressor = SizeCompressor::pack(data.clone()).into_shrewd();
-            assert_eq!(
-                compressor.iter().collect::<Vec<_>>(),
-                data,
-                "Size len {len}"
-            );
-            assert_iter_matches_get(&compressor, &format!("Size len {len}"));
+            let packed = SizeEncoding::pack(data.clone()).into_shrewd();
+            assert_eq!(packed.iter().collect::<Vec<_>>(), data, "Size len {len}");
+            assert_iter_matches_get(&packed, &format!("Size len {len}"));
             assert_iter_matches_get(&Shrewd::pack(data), &format!("Shrewd len {len}"));
         }
     }
 
     /// Every strict prefix of a valid encoding must fail to decode instead of panicking.
-    fn assert_truncation_is_eof<C: Compressor<Value = i64>>(compressor: C, label: &str) {
-        let bytes = compressor.to_bytes();
+    fn assert_truncation_is_eof<C: Container<Value = i64>>(encoding: C, label: &str) {
+        let bytes = encoding.to_bytes();
         for len in 0..bytes.len() {
             assert_eq!(
                 C::from_bytes(&bytes[..len]).err(),
@@ -1624,42 +1615,36 @@ mod tests {
     #[test]
     fn test_truncated_bytes_are_eof() {
         let data: Vec<i64> = vec![7, 7, -7, 300, 7];
-        assert_truncation_is_eof(SizeCompressor::pack(data.clone()), "Size");
-        assert_truncation_is_eof(OffsetCompressor::pack(data.clone()), "Offset");
-        assert_truncation_is_eof(DictionaryCompressor::pack(data.clone()), "Dictionary");
-        assert_truncation_is_eof(ConstantCompressor::pack(vec![7; 5]), "Constant");
+        assert_truncation_is_eof(SizeEncoding::pack(data.clone()), "Size");
+        assert_truncation_is_eof(OffsetEncoding::pack(data.clone()), "Offset");
+        assert_truncation_is_eof(DictionaryEncoding::pack(data.clone()), "Dictionary");
+        assert_truncation_is_eof(ConstantEncoding::pack(vec![7; 5]), "Constant");
         assert_truncation_is_eof(Shrewd::pack(data), "Shrewd");
         assert_truncation_is_eof(Shrewd::pack(vec![7; 5]), "Shrewd Constant");
     }
 
     #[test]
     fn test_wrong_header_is_rejected() {
-        let bytes = SizeCompressor::pack(vec![1, 2, 3]).to_bytes();
+        let bytes = SizeEncoding::pack(vec![1, 2, 3]).to_bytes();
         assert_eq!(
-            OffsetCompressor::from_bytes(&bytes).err(),
-            Some(DecodeError::InvalidCompressorType(
-                CompressorType::Size as u8
-            ))
+            OffsetEncoding::from_bytes(&bytes).err(),
+            Some(DecodeError::InvalidEncoding(Encoding::Size as u8))
         );
         assert_eq!(
             Shrewd::<i64>::from_bytes(&[FORMAT_VERSION, 9]).err(),
-            Some(DecodeError::InvalidCompressorType(9))
+            Some(DecodeError::InvalidEncoding(9))
         );
 
         // Constant bytes are 18 long, enough to be misread as another encoding if the header
         // were not checked.
-        let constant = ConstantCompressor::pack(vec![1; 3]).to_bytes();
+        let constant = ConstantEncoding::pack(vec![1; 3]).to_bytes();
         assert_eq!(
-            SizeCompressor::from_bytes(&constant).err(),
-            Some(DecodeError::InvalidCompressorType(
-                CompressorType::Constant as u8
-            ))
+            SizeEncoding::from_bytes(&constant).err(),
+            Some(DecodeError::InvalidEncoding(Encoding::Constant as u8))
         );
         assert_eq!(
-            ConstantCompressor::from_bytes(&bytes).err(),
-            Some(DecodeError::InvalidCompressorType(
-                CompressorType::Size as u8
-            ))
+            ConstantEncoding::from_bytes(&bytes).err(),
+            Some(DecodeError::InvalidEncoding(Encoding::Size as u8))
         );
     }
 
@@ -1672,7 +1657,7 @@ mod tests {
             Some(DecodeError::UnsupportedVersion(FORMAT_VERSION + 1))
         );
         assert_eq!(
-            SizeCompressor::from_bytes(&bytes).err(),
+            SizeEncoding::from_bytes(&bytes).err(),
             Some(DecodeError::UnsupportedVersion(FORMAT_VERSION + 1))
         );
     }
@@ -1687,7 +1672,7 @@ mod tests {
             3, 0, 0, 0, 0, 0, 0, 0, // length: 3 (u64)
             1, 0xFE, 3, // 1, -2, 3
         ];
-        assert_eq!(SizeCompressor::pack(vec![1, -2, 3]).to_bytes(), size);
+        assert_eq!(SizeEncoding::pack(vec![1, -2, 3]).to_bytes(), size);
 
         let offset = [
             1, 2, // version, Offset
@@ -1697,7 +1682,7 @@ mod tests {
             0xFF, 0, 1, // deltas: -1, 0, 1
         ];
         assert_eq!(
-            OffsetCompressor::pack(vec![1000, 1001, 1002]).to_bytes(),
+            OffsetEncoding::pack(vec![1000, 1001, 1002]).to_bytes(),
             offset
         );
 
@@ -1711,7 +1696,7 @@ mod tests {
             0, 1, 0, // indices
         ];
         assert_eq!(
-            DictionaryCompressor::pack(vec![7, -7, 7]).to_bytes(),
+            DictionaryEncoding::pack(vec![7, -7, 7]).to_bytes(),
             dictionary
         );
 
@@ -1721,18 +1706,18 @@ mod tests {
             0xF9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // value: -7 (i64)
         ];
         assert_eq!(
-            ConstantCompressor::pack(vec![-7, -7, -7]).to_bytes(),
+            ConstantEncoding::pack(vec![-7, -7, -7]).to_bytes(),
             constant
         );
     }
 
     #[test]
     fn test_dictionary_index_out_of_range_is_rejected() {
-        let mut bytes = DictionaryCompressor::pack(vec![7, -7, 7]).to_bytes();
+        let mut bytes = DictionaryEncoding::pack(vec![7, -7, 7]).to_bytes();
         let last = bytes.len() - 1;
         bytes[last] = 5; // the table has 2 entries
         assert_eq!(
-            DictionaryCompressor::from_bytes(&bytes).err(),
+            DictionaryEncoding::from_bytes(&bytes).err(),
             Some(DecodeError::InvalidDictionaryIndex(5))
         );
         assert_eq!(
@@ -1741,13 +1726,13 @@ mod tests {
         );
 
         // Indices wider than one byte are checked too.
-        let wide = DictionaryCompressor::pack((0..300).collect());
+        let wide = DictionaryEncoding::pack((0..300).collect());
         assert_eq!(wide.index_size, IndexSize::U16);
         let mut bytes = wide.to_bytes();
         let last = bytes.len() - 2;
         bytes[last..].copy_from_slice(&300u16.to_le_bytes());
         assert_eq!(
-            DictionaryCompressor::from_bytes(&bytes).err(),
+            DictionaryEncoding::from_bytes(&bytes).err(),
             Some(DecodeError::InvalidDictionaryIndex(300))
         );
     }
@@ -1758,22 +1743,22 @@ mod tests {
         let offset_data: Vec<i64> = (0..100).map(|x| 5_000_000 + x * 300).collect();
         let dictionary_data: Vec<i64> = (0..1000).map(|x| (x % 300) << 40).collect();
 
-        let compressor = Shrewd::pack(size_data.clone());
-        assert!(matches!(compressor.0, IntCompressor::Size(_)));
-        assert_round_trip(compressor, &size_data, "Shrewd Size");
+        let packed = Shrewd::pack(size_data.clone());
+        assert!(matches!(packed.0, IntContainer::Size(_)));
+        assert_round_trip(packed, &size_data, "Shrewd Size");
 
-        let compressor = Shrewd::pack(offset_data.clone());
-        assert!(matches!(compressor.0, IntCompressor::Offset(_)));
-        assert_round_trip(compressor, &offset_data, "Shrewd Offset");
+        let packed = Shrewd::pack(offset_data.clone());
+        assert!(matches!(packed.0, IntContainer::Offset(_)));
+        assert_round_trip(packed, &offset_data, "Shrewd Offset");
 
-        let compressor = Shrewd::pack(dictionary_data.clone());
-        assert!(matches!(compressor.0, IntCompressor::Dictionary(_)));
-        assert_round_trip(compressor, &dictionary_data, "Shrewd Dictionary");
+        let packed = Shrewd::pack(dictionary_data.clone());
+        assert!(matches!(packed.0, IntContainer::Dictionary(_)));
+        assert_round_trip(packed, &dictionary_data, "Shrewd Dictionary");
 
         let constant_data: Vec<i64> = vec![-5_000_000_000; 1000];
-        let compressor = Shrewd::pack(constant_data.clone());
-        assert!(matches!(compressor.0, IntCompressor::Constant(_)));
-        assert_round_trip(compressor, &constant_data, "Shrewd Constant");
+        let packed = Shrewd::pack(constant_data.clone());
+        assert!(matches!(packed.0, IntContainer::Constant(_)));
+        assert_round_trip(packed, &constant_data, "Shrewd Constant");
 
         assert_round_trip(Shrewd::pack(vec![]), &[], "Shrewd empty");
     }
@@ -1782,29 +1767,29 @@ mod tests {
     /// comparing their exact sizes: the smallest, with Constant only when every value is the
     /// same, a dictionary only when fewer than half of the values are distinct, and Size over
     /// Offset when they are the same size.
-    fn smallest_encoding(data: &[i64]) -> CompressorType {
+    fn smallest_encoding(data: &[i64]) -> Encoding {
         let heap = |bytes: usize, value_size: usize| bytes - value_size;
-        let size = SizeCompressor::pack(data.to_vec());
+        let size = SizeEncoding::pack(data.to_vec());
         let size_bytes = heap(size.memory_size(), size_of_val(&size));
-        let offset = OffsetCompressor::pack(data.to_vec());
+        let offset = OffsetEncoding::pack(data.to_vec());
         let offset_bytes = heap(offset.memory_size(), size_of_val(&offset));
-        let dictionary = DictionaryCompressor::pack(data.to_vec());
+        let dictionary = DictionaryEncoding::pack(data.to_vec());
         let dictionary_bytes = heap(dictionary.memory_size(), size_of_val(&dictionary));
         let plain_bytes = size_bytes.min(offset_bytes);
         // Checked differently from `pack` (which compares the minimum and maximum), so that a
         // mistake in either one shows up as a disagreement.
         let constant_bytes = (!data.is_empty() && data.iter().all(|&x| x == data[0]))
-            .then(|| ConstantCompressor::pack(data.to_vec()))
+            .then(|| ConstantEncoding::pack(data.to_vec()))
             .map(|c| heap(c.memory_size(), size_of_val(&c)));
         if constant_bytes.is_some_and(|b| b <= plain_bytes.min(dictionary_bytes)) {
-            CompressorType::Constant
+            Encoding::Constant
         } else if dictionary.unique_values.len() < data.len() / 2 && dictionary_bytes < plain_bytes
         {
-            CompressorType::Dictionary
+            Encoding::Dictionary
         } else if offset_bytes < size_bytes {
-            CompressorType::Offset
+            Encoding::Offset
         } else {
-            CompressorType::Size
+            Encoding::Size
         }
     }
 
@@ -1816,7 +1801,7 @@ mod tests {
         // Every value appears twice before the next one is new.
         let original: Vec<i64> = distinct.iter().flat_map(|&x| [x, x, -7]).collect();
         let mut v = original.clone();
-        assert!(DictionaryCompressor::replace_with_indices(&mut v, 512, 512).is_none());
+        assert!(DictionaryEncoding::replace_with_indices(&mut v, 512, 512).is_none());
         assert_eq!(v, original, "values not restored");
 
         // The over-limit value comes after a run of duplicates of earlier values.
@@ -1825,12 +1810,12 @@ mod tests {
         original.push(distinct[512]);
         original.extend(&distinct[..10]);
         let mut v = original.clone();
-        assert!(DictionaryCompressor::replace_with_indices(&mut v, 512, 512).is_none());
+        assert!(DictionaryEncoding::replace_with_indices(&mut v, 512, 512).is_none());
         assert_eq!(v, original, "values not restored after duplicates");
 
         // Exactly at the limit, indexing succeeds.
         let mut v = original[..1024].to_vec();
-        let lookup = DictionaryCompressor::replace_with_indices(&mut v, 512, 512).unwrap();
+        let lookup = DictionaryEncoding::replace_with_indices(&mut v, 512, 512).unwrap();
         assert_eq!(lookup.len(), 512);
         assert_eq!(lookup.values(), &distinct[..512]);
         assert!(
@@ -1905,11 +1890,7 @@ mod tests {
         ];
         for (label, data) in cases {
             let packed = Shrewd::pack(data.clone());
-            assert_eq!(
-                packed.compressor_type(),
-                smallest_encoding(&data),
-                "{label}"
-            );
+            assert_eq!(packed.encoding(), smallest_encoding(&data), "{label}");
             // A dictionary that was tried and turned down must leave the values intact.
             assert_eq!(packed.iter().collect::<Vec<_>>(), data, "{label}: values");
         }

@@ -13,7 +13,7 @@ let packed = Shrewd::pack(vec![1_000_000, 1_000_005, 1_000_010]);
 
 assert_eq!(packed.get(1), Some(1_000_005));
 assert_eq!(packed.len(), 3);
-println!("{} bytes, stored as {}", packed.memory_size(), packed.compressor_type());
+println!("{} bytes, stored as {}", packed.memory_size(), packed.encoding());
 ```
 
 No dependencies, no `unsafe` code.
@@ -51,10 +51,10 @@ Add `shrewd-rs` to your `Cargo.toml`:
 shrewd-rs = "0.2.0"
 ```
 
-Everything is available from the crate root: `Shrewd`, `Element`, `CompressorType`, `DecodeError`, `Iter` and `DEFAULT_BLOCK_SIZE`.
+Everything is available from the crate root: `Shrewd`, `Element`, `Encoding`, `DecodeError`, `Iter` and `DEFAULT_BLOCK_SIZE`.
 
 ```rust
-use shrewd_rs::{CompressorType, Shrewd};
+use shrewd_rs::{Encoding, Shrewd};
 
 fn main() {
     // A small, highly repetitive dataset of large values.
@@ -65,7 +65,7 @@ fn main() {
 
     // `pack` consumes the vector and picks the best encoding.
     let packed = Shrewd::pack(data);
-    assert_eq!(packed.compressor_type(), CompressorType::Dictionary);
+    assert_eq!(packed.encoding(), Encoding::Dictionary);
 
     // Random access. `get` returns None past the end instead of panicking.
     assert_eq!(packed.get(0), Some(i32::MIN as i64));
@@ -191,7 +191,7 @@ fn round_trip() -> Result<(), DecodeError> {
 | :--- | :--- |
 | `UnexpectedEOF` | The input ended before the encoded data did. |
 | `UnsupportedVersion(u8)` | The bytes were written in a format version this release can't read. |
-| `InvalidCompressorType(u8)` | The encoding byte is not a known encoding, or bytes from one encoding were read as another. |
+| `InvalidEncoding(u8)` | The encoding byte is not a known encoding, or bytes from one encoding were read as another. |
 | `InvalidDataSize(u8)` | A width byte is not 1, 2, 4 or 8. |
 | `InvalidDictionaryIndex(u64)` | A dictionary index points outside the dictionary, so the input is damaged. |
 | `WrongValueType { expected, found }` | The bytes hold the other value type, such as `f64` bytes read as `Shrewd<i64>`. Match it with `..`, because fields may be added. |
@@ -209,12 +209,12 @@ fn round_trip() -> Result<(), DecodeError> {
 * **Bit patterns** otherwise: each value is stored as its 64 bits. They still compress when the values are close together or few. For positive floats, each next larger `f64` has the next larger bit pattern, so values in a narrow range have bit patterns in a narrow range.
 
 ```rust
-use shrewd_rs::{CompressorType, Shrewd};
+use shrewd_rs::{Encoding, Shrewd};
 
 // Prices from 0.01 to 299.99 are 1 to 29,999 hundredths: 2 bytes each instead of 8.
 let prices: Vec<f64> = (1..=29_999).map(|cents| cents as f64 / 100.0).collect();
 let packed = Shrewd::pack(prices);
-assert_eq!(packed.compressor_type(), CompressorType::Size);
+assert_eq!(packed.encoding(), Encoding::Size);
 assert_eq!(packed.get(1_998), Some(19.99));
 assert!(packed.memory_size() < 2 * 29_999 + 100);
 ```
@@ -248,7 +248,7 @@ The encodings:
 | **`Dictionary`** | Palette encoding | Few distinct values, however large (status codes, categories). | A table of the distinct values, plus a `u8`/`u16`/`u32` index per element. |
 | **`Constant`** | One value, repeated | Every value the same (a partition key inside its partition, a column that was never set). | The value once, plus the number of elements: no heap memory, however many elements there are. |
 
-`compressor_type()` tells you which one was chosen. It prints as its name, so it works directly in logs. The choice cannot be set by the caller.
+`encoding()` tells you which one was chosen. It prints as its name, so it works directly in logs. The choice cannot be set by the caller.
 
 **Guarantees:**
 
@@ -260,7 +260,7 @@ The encodings:
 ### 🧭 Design Choices
 
 * **Whole-byte widths, on purpose.** Values and dictionary indices are stored in 1, 2, 4 or 8 bytes, so reading one is a single load with no bit shifting. Packing to the exact number of bits (as Parquet or FastLanes do) would save more space but make every read do more work.
-* **Compression of the bytes is left to you.** `shrewd` does the lightweight, random-access part. For storage or transfer, run a general-purpose compressor such as zstd or LZ4 over `to_bytes()` if you want the smallest size. Byte-aligned data suits these compressors well, because unused high bytes and repeated patterns are what they remove.
+* **Compression of the bytes is left to you.** `shrewd` does the lightweight, random-access part. For storage or transfer, run a general-purpose compressor such as zstd or LZ4 over `to_bytes()` if you want the smallest size. Byte-aligned data suits these encodings well, because unused high bytes and repeated patterns are what they remove.
 * **Read-only.** A packed vector never changes, which keeps the encodings simple and every read free of locking or bookkeeping.
 
 ---

@@ -39,7 +39,7 @@ mod shrewd;
 
 pub use shrewd::errors::DecodeError;
 pub use shrewd::iter::{DEFAULT_BLOCK_SIZE, Iter};
-pub use shrewd::{CompressorType, Element, Shrewd};
+pub use shrewd::{Element, Encoding, Shrewd};
 
 // Runs the README's code blocks as doc tests, so its examples can't fall out of date.
 #[cfg(doctest)]

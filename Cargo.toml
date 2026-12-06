@@ -5,12 +5,15 @@ edition = "2024"
 # `slice::as_chunks` and `if let` chains need 1.88.
 rust-version = "1.88"
 authors = ["Gil Tankus <gil.tankus@gmail.com>"]
-description = "A zero-vtable high-performance compression vector engine."
+description = "Compressed i64 and f64 vectors with fast random access: picks the smallest of four encodings, and stores decimals such as prices as integers."
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/MrTankus/shrewd-rs"
-keywords = ["compression", "integer", "vector", "columnar", "encoding"]
+keywords = ["compression", "integer", "float", "columnar", "encoding"]
 categories = ["compression", "data-structures", "encoding"]
+# Only these files are published. Without this list, any file in the folder would be
+# packaged, including local, untracked ones.
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "BENCHMARKS.md", "CHANGELOG.md", "LICENSE", "NOTICE"]
 
 [dev-dependencies]
 divan = "0.1.21"

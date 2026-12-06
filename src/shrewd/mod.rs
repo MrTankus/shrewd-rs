@@ -92,6 +92,14 @@ impl fmt::Display for CompressorType {
 ///
 /// It is implemented for `i64` and `f64`. It cannot be implemented outside this crate, because
 /// each type needs its own encoders.
+///
+/// # Integer literals
+///
+/// `i64` is the only integer type that implements `Element`, so Rust infers `i64` for integer
+/// literals: `Shrewd::pack(vec![10, 20, 30])` is a `Shrewd<i64>`. If a later release adds
+/// another integer type, such as `i32`, the same code could infer that type or stop compiling.
+/// Such an addition will therefore be a breaking release. Code that names the type, such as
+/// `vec![10i64, 20, 30]` or `Shrewd::<i64>::pack`, is not affected.
 pub trait Element: sealed::Sealed {}
 
 impl Element for i64 {}

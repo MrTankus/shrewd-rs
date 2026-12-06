@@ -51,7 +51,7 @@ Add `shrewd-rs` to your `Cargo.toml`:
 shrewd-rs = "0.2.0"
 ```
 
-Everything is available from the crate root: `Shrewd`, `CompressorType`, `DecodeError`, `Iter` and `DEFAULT_BLOCK_SIZE`.
+Everything is available from the crate root: `Shrewd`, `Element`, `CompressorType`, `DecodeError`, `Iter` and `DEFAULT_BLOCK_SIZE`.
 
 ```rust
 use shrewd_rs::{CompressorType, Shrewd};
@@ -194,6 +194,8 @@ fn round_trip() -> Result<(), DecodeError> {
 | `InvalidCompressorType(u8)` | The encoding byte is not a known encoding, or bytes from one encoding were read as another. |
 | `InvalidDataSize(u8)` | A width byte is not 1, 2, 4 or 8. |
 | `InvalidDictionaryIndex(u64)` | A dictionary index points outside the dictionary, so the input is damaged. |
+| `WrongValueType { expected, found }` | The bytes hold the other value type, such as `f64` bytes read as `Shrewd<i64>`. Match it with `..`, because fields may be added. |
+| `InvalidFloatScale(u8)` | The byte that says how `f64` values were stored is not a known value. |
 
 `DecodeError` implements `std::error::Error`, so `?` works with `Box<dyn Error>` and similar error types. New variants may be added in later releases, so a `match` on it needs a `_` arm.
 

@@ -1012,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dictionary_compressr_basic_fields() {
+    fn test_dictionary_encoding_basic_fields() {
         let data = vec![
             i64::MIN,
             i64::MAX,

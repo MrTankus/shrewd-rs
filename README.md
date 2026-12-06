@@ -26,19 +26,19 @@ No dependencies, no `unsafe` code.
 
 **A good fit:**
 
-* **Large read-only lookup tables** read by index, such as ID mappings, per-entity attributes, or the integer columns of a data snapshot. Once a `Vec<i64>` outgrows a cache level that the smaller `shrewd` copy still fits in, lookups are about 2× faster.
+* **Large read-only lookup tables** read by index, such as ID mappings, per-entity attributes, or the integer columns of a data snapshot. Once a `Vec<i64>` outgrows a cache level that the smaller `shrewd` copy still fits in, lookups are faster.
 * **Caches and datasets limited by RAM.** 1 GiB holds 537 million to 1.07 billion values instead of 134 million.
 * **Chunks and partitions in columnar storage.** A column that needs 64 bits across a whole table is often narrow inside one partition: timestamps in milliseconds in a 1-minute partition take 2 bytes instead of 8, and a column with one value per partition, such as the partition key, takes a fixed 56 bytes.
-* **Bulk reads of data that does not fit in the cache.** Reading 1–2 bytes per value instead of 8 makes copying values out 3.5–6× faster (when built for the target CPU).
+* **Bulk reads of data that does not fit in the cache.** Reading 1–2 bytes per value instead of 8 makes copying values out faster (when built for the target CPU).
 * **Storing and sending data.** The serialized form is as small as the data in memory, and the same on every platform.
 
 **Not a good fit:**
 
-* **Data that fits in the cache and is mostly scanned.** A `Vec<i64>` loop uses SIMD and is 2.3–5× faster.
+* **Data that fits in the cache and is mostly scanned.** A `Vec<i64>` loop uses SIMD and is several times faster.
 * **Data that changes.** `shrewd` is read-only once packed.
 * **Ranges you know when writing the code.** If all values fit in an `i16`, a `Vec<i16>` gives the same saving with no decoding at all.
 
-The ratios come from one machine; see Performance below for a summary and [BENCHMARKS.md](BENCHMARKS.md) for the full measurements.
+See Performance below for a summary and [BENCHMARKS.md](BENCHMARKS.md) for the measurements.
 
 ---
 
@@ -277,9 +277,9 @@ The encodings:
 * **Choose the read method by access pattern.** Use `get` for a few elements, `iter().fold` / `sum` / `for_each` for full scans, and `decode_into` for streaming with a fixed buffer. A plain `for` loop is convenient but slower, because it pulls values one at a time.
 * **Pick the iterator block size for your environment.**
   * `iter()` decodes 64 values at a time (512 bytes of stack), which is safe on small embedded stacks and cheap to start.
-  * On desktop and server CPUs built for the target CPU (below), `iter_buffered::<1024>()` makes `fold`-style scans 1.5–1.7× faster. In a default build it is slightly slower than `iter()`. It takes 8 KiB of stack and is slower to start, so keep `iter()` for short reads such as `take` or `find`.
+  * On desktop and server CPUs built for the target CPU (below), `iter_buffered::<1024>()` makes `fold`-style scans faster. In a default build it is slightly slower than `iter()`. It takes 8 KiB of stack and is slower to start, so keep `iter()` for short reads such as `take` or `find`.
   * A block size of 0 does not compile.
-* **Build for your CPU when scan speed matters.** The decode loops auto-vectorize. With `-C target-cpu=native` (or a specific `-C target-cpu=...` for your deployment hardware), bulk decoding of `Size` and `Offset` data runs 4–5× faster than the baseline x86-64 build. `Dictionary` data gains little, because every value needs a lookup in its table:
+* **Build for your CPU when scan speed matters.** The decode loops auto-vectorize. With `-C target-cpu=native` (or a specific `-C target-cpu=...` for your deployment hardware), bulk decoding of `Size` and `Offset` data runs several times faster than the baseline x86-64 build. `Dictionary` data gains little, because every value needs a lookup in its table:
   ```sh
   RUSTFLAGS="-C target-cpu=native" cargo build --release
   ```
@@ -295,16 +295,15 @@ The encodings:
 
 ### Speed Compared with `Vec<i64>`
 
-A rough summary of the measurements. Timings depend on the machine and the build. [BENCHMARKS.md](BENCHMARKS.md) has the full tables, the machine they were measured on, and how to run them yourself.
+Which one is faster depends on where the data sits in the cache and how it is read. Timings depend on the machine and the build, so this section only gives the direction. [BENCHMARKS.md](BENCHMARKS.md) has the measurements for `i64` and `f64`, the machines they were measured on, and how to run them yourself.
 
 | Situation | `shrewd` compared with `Vec<i64>` |
 | :--- | :--- |
-| Random lookups, both fit in the same cache level | 1.1–2× slower (about 3 ns against 2.5 ns per lookup in L1) |
-| Random lookups, `shrewd` fits in a faster cache level than the `Vec<i64>` | about 2× faster (4.2–4.7 ns against 10.3 ns at 262,144 values) |
-| Random lookups in main memory | about the same for single lookups, about 1.2× slower for independent reads |
-| Full scans of data in the cache, default build | 2.3–5× slower (`iter().fold` is the fastest way to scan) |
-| Bulk reads from main memory, native build | 3.5–6× faster for `Size` and `Offset`, about the same for `Dictionary` |
-| `pack` | 1.7–3.0 G values/s for `Size` and `Offset`, 80–400 M values/s for `Dictionary` |
+| Random lookups, both fit in the same cache level | slower |
+| Random lookups, `shrewd` fits in a faster cache level than the `Vec<i64>` | faster |
+| Random lookups in main memory | about the same for single lookups, slower for independent reads |
+| Full scans of data in the cache, default build | several times slower (`iter().fold` is the fastest way to scan) |
+| Bulk reads from main memory, native build | faster for `Size` and `Offset`, about the same for `Dictionary` |
 
 ### Memory
 
@@ -337,7 +336,7 @@ A chunk of 4,096 values in a range of 251 takes 4.05 KiB in `shrewd` and 32.02 K
 
 ## ⚠️ Limitations
 
-* **Packing Dictionary data is the slowest path** (4–40× slower than `Size` or `Offset`, and slower with more distinct values), because every value is looked up in a hash table to find its index.
+* **Packing Dictionary data is the slowest path** (many times slower than `Size` or `Offset`, and slower with more distinct values; see [BENCHMARKS.md](BENCHMARKS.md#encoding-and-serialization)), because every value is looked up in a hash table to find its index.
 * **`i64` and `f64` only.**
 * **A single NaN, infinity or `-0.0` stores all of a vector's `f64` values as bit patterns,** which usually means 8 bytes per value.
 * **Requires `std`** (`no_std` support is planned).

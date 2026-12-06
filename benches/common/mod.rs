@@ -333,11 +333,16 @@ impl Dataset for F64LateNan {
     }
 }
 
-/// `pack`'s worst case for restarts: whole numbers from 0 to 9, then 18 values at the very end
-/// that each need one more decimal place than the one before (0.2, 0.03, 0.004, ...). Each of
-/// them raises the number of places, and the check starts over from the first value, so `pack`
-/// checks every value 19 times before choosing 18 places. Stored as 28 distinct integers up to
-/// 9 × 10^18, in a dictionary with 1-byte indices.
+/// `pack`'s worst case for restarts: zeros, then 16 values at the very end that each need one
+/// more decimal place than the one before (0.001, 0.0001, ..., 10^-18). Each of them raises the
+/// number of places, and the check starts over from the first value, so `pack` checks every
+/// value 17 times before choosing 18 places. Stored as 17 distinct integers, in a dictionary
+/// with 1-byte indices.
+///
+/// 16 raises is the most data can force. A decimal's integer must stay below 2^51, about
+/// 2.25 × 10^15, so with 18 places every value must be below 0.00225: no value can need only
+/// 1 or 2 places, and the raises go 0 → 3, 4, ..., 18. The other values must be 0 for the same
+/// reason, unless they need 3 or more places themselves, which would raise the places early.
 pub struct F64LateRaises;
 
 impl Dataset for F64LateRaises {
@@ -347,17 +352,16 @@ impl Dataset for F64LateRaises {
     const PACKED_BYTES_PER_ELEMENT: usize = 1;
     const DECIMAL_PLACES: Option<u8> = Some(18);
 
-    fn value(rng: &mut Rng) -> f64 {
-        rng.below(10) as f64
+    fn value(_rng: &mut Rng) -> f64 {
+        0.0
     }
 
     fn generate(len: usize) -> Vec<f64> {
-        let mut rng = Rng::new(0x5EED ^ len as u64);
-        let mut values: Vec<f64> = (0..len).map(|_| Self::value(&mut rng)).collect();
-        let tail = len.saturating_sub(18);
-        for (places, value) in (1..).zip(&mut values[tail..]) {
-            // The decimal 0.0...0d with `places` places, parsed as text would be.
-            *value = format!("{}e-{places}", places % 9 + 1).parse().unwrap();
+        let mut values = vec![0.0; len];
+        let tail = len.saturating_sub(16);
+        for (places, value) in (3..).zip(&mut values[tail..]) {
+            // 10^-places, parsed as text would be.
+            *value = format!("1e-{places}").parse().unwrap();
         }
         values
     }
@@ -365,10 +369,9 @@ impl Dataset for F64LateRaises {
 
 /// Readings with 17 significant digits in a narrow range, 1234.5678901234000 to
 /// 1234.5678901234999, parsed as text would be: many digits, but few steps between the
-/// smallest and the largest. They are stored with 14 decimal places, whose integers span about
-/// 10,000, so Offset stores them in 2 bytes each. (Their bit patterns span 439 steps, so bit
-/// patterns with Offset would be as small.) Random digits over a wide range, which
-/// no encoding can shrink, are `F64Random`.
+/// smallest and the largest. As decimals their integers would need 14 places and pass 2^51, so
+/// they are stored as bit patterns, which span only 439 steps: 2 bytes each with Offset. Random
+/// digits over a wide range, which no encoding can shrink, are `F64Random`.
 pub struct F64ManyDigits;
 
 impl Dataset for F64ManyDigits {
@@ -376,7 +379,6 @@ impl Dataset for F64ManyDigits {
     const STRATEGY: &'static str = "Offset";
     const LABEL: &'static str = "F64Digits";
     const PACKED_BYTES_PER_ELEMENT: usize = 2;
-    const DECIMAL_PLACES: Option<u8> = Some(14);
 
     fn value(rng: &mut Rng) -> f64 {
         format!("1234.5678901234{:03}", rng.below(1_000))

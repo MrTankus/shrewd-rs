@@ -24,6 +24,19 @@ pub enum DecodeError {
     InvalidDictionaryIndex(u64),
     /// The bytes hold values of type `found`, not the type `expected` that was asked for, for
     /// example `f64` bytes read with `Shrewd::<i64>::from_bytes`.
+    ///
+    /// More fields may be added in later releases, so match it with `..`:
+    ///
+    /// ```
+    /// use shrewd_rs::{DecodeError, Shrewd};
+    ///
+    /// let bytes = Shrewd::pack(vec![1.5, 2.5]).to_bytes();
+    /// match Shrewd::<i64>::from_bytes(&bytes) {
+    ///     Err(DecodeError::WrongValueType { found, .. }) => assert_eq!(found, "f64"),
+    ///     _ => unreachable!(),
+    /// }
+    /// ```
+    #[non_exhaustive]
     WrongValueType {
         /// The value type that was asked for.
         expected: &'static str,

@@ -92,6 +92,14 @@ impl fmt::Display for Encoding {
 ///
 /// It is implemented for `i64` and `f64`. It cannot be implemented outside this crate, because
 /// each type needs its own encoders.
+///
+/// # Integer literals
+///
+/// `i64` is the only integer type that implements `Element`, so Rust infers `i64` for integer
+/// literals: `Shrewd::pack(vec![10, 20, 30])` is a `Shrewd<i64>`. If a later release adds
+/// another integer type, such as `i32`, the same code could infer that type or stop compiling.
+/// Such an addition will therefore be a breaking release. Code that names the type, such as
+/// `vec![10i64, 20, 30]` or `Shrewd::<i64>::pack`, is not affected.
 pub trait Element: sealed::Sealed {}
 
 impl Element for i64 {}
@@ -102,7 +110,9 @@ mod sealed {
 
     /// The part of [`Element`](super::Element) that users cannot name or implement: how each
     /// type of value is stored.
-    pub trait Sealed: Copy + Default + std::fmt::Debug {
+    // `Send + Sync` on the value type lets generic code rely on `Iter<'_, BLOCK, T>`, which
+    // buffers values of type `T`, being shareable between threads, as each concrete `Iter` is.
+    pub trait Sealed: Copy + Default + std::fmt::Debug + Send + Sync {
         /// What a `Shrewd` holding this type stores. `Send + Sync` here lets generic code rely
         /// on `Shrewd<T>` being shareable between threads, as each concrete `Shrewd` is.
         type Repr: Container<Value = Self> + std::fmt::Debug + Send + Sync;
@@ -119,7 +129,8 @@ mod sealed {
 
 // A compressed container of values: it holds the data and answers `get`, `len`, `to_bytes` and
 // the rest. Implemented by the four encodings (`SizeEncoding` and the others), by
-// `IntContainer`, which holds one of them, and by `FloatContainer`. It cannot be named outside
+// `IntContainer`, which holds one of them, by `FloatContainer`, and by `Shrewd<T>`, which
+// forwards to what it holds. It cannot be named outside
 // the crate: users call the methods on `Shrewd`, which forward to the container it holds.
 pub trait Container: Sized {
     /// The type of the values that are stored.
@@ -156,12 +167,13 @@ pub trait Container: Sized {
 ///
 /// `f64` values are turned into integers, which the same encodings store. When every value is
 /// a decimal with at most 18 places, such as a price, the integers are its digits: 19.99 is
-/// stored as 1999 with 2 places. Decimals are found reliably up to about 15 significant
-/// digits; most with 16 or 17 are stored as bit patterns. Otherwise the integers are the values'
-/// bit patterns. Either way every
-/// value comes back with exactly its bits, including `-0.0`, infinities, and NaNs with their
-/// payloads. Bit patterns save memory only when the data has few distinct values or one value
-/// everywhere.
+/// stored as 1999 with 2 places. A decimal's integer must be below 2^51 (about 2.25 × 10^15),
+/// so decimals have up to 15 significant digits (16 when the digits, read as one number, are
+/// below 2.25 × 10^15). Otherwise the integers are the values' bit patterns. Either way every value comes back with
+/// exactly its bits, including `-0.0`, infinities, and NaNs with their payloads. Bit patterns
+/// save memory when the data has one value everywhere, few distinct values, or values close
+/// together: for positive values, each next larger `f64` has the next larger bit pattern, so
+/// Offset can store them narrower.
 ///
 /// One value without a decimal form, such as NaN, an infinity, `-0.0` or 1/3, stores all the
 /// values as bit patterns. So if NaN marks missing values, the decimal saving is lost.
@@ -308,9 +320,11 @@ impl<T: Element> Shrewd<T> {
     /// are 8-byte `u64` values, so bytes written on a 64-bit system can be read on a 32-bit one.
     ///
     /// Every encoding starts with two bytes: the format version (currently 1) and the encoding
-    /// (1 = Size, 2 = Offset, 3 = Dictionary, 4 = Constant). A release that changes the layout will also change
-    /// the version, so older or newer bytes are rejected instead of being read wrongly. The rest
-    /// depends on the encoding:
+    /// (1 = Size, 2 = Offset, 3 = Dictionary, 4 = Constant). A release that changes the layout
+    /// of existing data will also change the version, so older or newer bytes are rejected
+    /// instead of being read wrongly. A new encoding or value type gets a new tag under the same
+    /// version instead, as Constant (4) and `f64` (5) did in 0.2.0: older releases reject it as
+    /// an unknown encoding. The rest depends on the encoding:
     ///
     /// | Encoding | After the two header bytes |
     /// | :--- | :--- |
@@ -367,11 +381,17 @@ impl<T: Element> Shrewd<T> {
     ///
     /// Returns a [`DecodeError`] if the input is too short, was written in a format version this
     /// release cannot read, names an unknown encoding or width, contains a dictionary index
-    /// outside the dictionary, or holds values of the other type (`f64` bytes read as
-    /// `Shrewd<i64>`, or the reverse). See [`DecodeError`] for the cases.
+    /// outside the dictionary, holds values of the other type (`f64` bytes read as
+    /// `Shrewd<i64>`, or the reverse), or has an unknown `f64` scale byte. See [`DecodeError`]
+    /// for the cases.
     ///
-    /// Every value that this method accepts can be read without a panic. Bytes after the end of
-    /// the encoded data are ignored.
+    /// Every value that this method accepts can be read with `get`, `iter` and `decode_into`
+    /// without a panic. Bytes after the end of the encoded data are ignored.
+    ///
+    /// The element count of Constant data is not checked (see above), so damaged bytes can
+    /// claim any length, up to `u64::MAX`. Code that allocates for every element, such as
+    /// `iter().collect::<Vec<_>>()`, can then fail. When the bytes come from an untrusted
+    /// source, check `len()` before collecting.
     ///
     /// The bytes are only read when the program runs, so they cannot tell the compiler which
     /// type of value to return. When nothing else in the code says it, name the type:

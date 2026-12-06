@@ -342,6 +342,10 @@ A chunk of 4,096 values in a range of 251 takes 4.05 KiB in `shrewd` and 32.02 K
 * **A single NaN, infinity or `-0.0` stores all of a vector's `f64` values as bit patterns,** which usually means 8 bytes per value.
 * **Requires `std`** (`no_std` support is planned).
 
+## 🤝 Contributing
+
+Bug reports, fixes, benchmark results from new hardware and new features are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to propose a change and what a pull request needs.
+
 ## 📜 License
 
 Licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0).

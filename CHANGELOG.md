@@ -8,7 +8,7 @@ All notable changes to this crate are listed here. Versions follow [Semantic Ver
 
 - **`f64` support.**
   - **What:** `Shrewd<f64>` has the same methods as `Shrewd<i64>`.
-  - **Decimals:** when every value is a decimal with at most 18 places, such as a price, each value is stored as its digits: 19.99 becomes 1999 with 2 places. Prices from 0.01 to 299.99 take 2 bytes each instead of 8. This works reliably up to about 15 significant digits.
+  - **Decimals:** when every value is a decimal with at most 18 places, such as a price, each value is stored as its digits: 19.99 becomes 1999 with 2 places. Prices from 0.01 to 299.99 take 2 bytes each instead of 8. A decimal's integer must be below 2^51 (about 2.25 × 10^15), so decimals have up to 15 significant digits, or 16 when the digits, read as one number, are below 2.25 × 10^15.
   - **Bit patterns** otherwise: they still compress when the values are close together or few.
   - **Exact:** every value comes back with exactly its bits, including `-0.0`, infinities and NaNs with their payloads.
 - **The `Element` trait:** the value types a `Shrewd` can hold, `i64` and `f64`. It is sealed: it can be named in generic code, but not implemented outside this crate.
@@ -29,16 +29,19 @@ All notable changes to this crate are listed here. Versions follow [Semantic Ver
   | `Shrewd::compressor_type()` | `Shrewd::encoding()` |
   | `DecodeError::InvalidCompressorType(u8)` | `DecodeError::InvalidEncoding(u8)` |
 
-  The variants (`Size`, `Offset`, `Dictionary`, `Constant`) and their values (1–4) are unchanged.
+  The variants `Size`, `Offset` and `Dictionary` and their values (1–3) are unchanged; `Constant` (4) is new.
 - **`Shrewd` is generic: `Shrewd<T: Element = i64>`.** A plain `Shrewd` still means `Shrewd<i64>`, so code that names the type is unaffected.
 - **`Iter` has a value-type parameter: `Iter<'a, BLOCK, T = i64>`.** It comes after `BLOCK`, so `Iter<'_, 1024>` still compiles.
-- **Some code needs a type annotation,** because Rust doesn't use a default type parameter to infer a type. These now fail to compile with error E0283:
+- **Some code needs a type annotation,** because Rust doesn't use a default type parameter to infer a type. Any call where `pack`, `from` or `from_bytes` was the only thing that fixed the value type now fails to compile with error E0283. For example:
   - `let packed = Shrewd::pack(Vec::new());`
+  - `let packed = Shrewd::pack(Vec::with_capacity(n));`
+  - `let packed = Shrewd::pack(line.split(',').map(|s| s.parse().unwrap()).collect());`
   - `let packed = Shrewd::from(vec![]);`
   - `let packed = Shrewd::from_bytes(&bytes)?;`, when nothing else fixes the type.
 
   Name the type instead: `Shrewd::<i64>::from_bytes(&bytes)?`, or `let packed: Shrewd = ...`. Code whose values fix the type, such as `Shrewd::pack(vec![1, 2, 3])`, compiles as before.
 - **Vectors where every value is the same now report `Encoding::Constant`,** including 1-element vectors. Their `memory_size()` is now a small fixed size. Code that matched on the other three encodings needs to handle `Constant`. The enum was already `#[non_exhaustive]`, so a `_` arm already covers it.
+- **`Debug` output** names the new internal types, such as `SizeEncoding` instead of `SizeCompressor`. Don't rely on its format.
 
 ### Byte Format
 
@@ -49,6 +52,7 @@ All notable changes to this crate are listed here. Versions follow [Semantic Ver
 - **The `f64` layout:**
   - one extra byte after the version and the `f64` marker, holding the number of decimal places (0–18), or 255 for bit patterns;
   - then the integers, in the same layout as `i64` data.
+- **The element count of Constant data is not checked against the input,** because the value is stored only once, so any count is valid. Damaged bytes can claim billions of elements: check `len()` before collecting data from an untrusted source.
 
 ### Fixed
 

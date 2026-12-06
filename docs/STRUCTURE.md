@@ -26,7 +26,7 @@ So `f64` support is a layer on top of the `i64` machinery, not a second copy of 
 * **the four encodings:** `SizeEncoding`, `OffsetEncoding`, `DictionaryEncoding` and `ConstantEncoding`;
 * **the public enum that names them:** `Encoding`.
 
-Every type that holds compressed values implements the `Container` trait: the four encodings, `IntContainer` (which holds one of them) and `FloatContainer`. A container holds the data and answers `get`; it is not an algorithm. The associated type `Element::Repr` is named for its role instead: it is what a `Shrewd<T>` holds inside (`Shrewd<T>(T::Repr)`), the way `IntoIterator::IntoIter` is named for its role and bounded by `Iterator`.
+Every type that holds compressed values implements the `Container` trait: the four encodings, `IntContainer` (which holds one of them), `FloatContainer`, and `Shrewd<T>` itself, which forwards to what it holds. A container holds the data and answers `get`; it is not an algorithm. The associated type `Repr` (declared on the sealed supertrait of `Element`) is named for its role instead: it is what a `Shrewd<T>` holds inside (`Shrewd<T>(T::Repr)`), the way `IntoIterator::IntoIter` is named for its role and bounded by `Iterator`.
 
 ---
 
@@ -47,7 +47,7 @@ flowchart LR
 | Module | What it holds |
 | :--- | :--- |
 | [`lib.rs`](../src/lib.rs) | Re-exports the public API: `Shrewd`, `Element`, `Encoding`, `DecodeError`, `Iter`, `DEFAULT_BLOCK_SIZE` |
-| [`shrewd/mod.rs`](../src/shrewd/mod.rs) | The type definitions: `Shrewd`, the `Element` and `Container` traits, `IntContainer` and the four encoding structs |
+| [`shrewd/mod.rs`](../src/shrewd/mod.rs) | The type definitions: `Shrewd`, the `Encoding` enum, the `Element` and `Container` traits, `IntContainer` and the four encoding structs |
 | [`shrewd/encodings.rs`](../src/shrewd/encodings.rs) | The behaviour of `i64` storage: `IntContainer::pack` (choosing the encoding), each encoding's reads and byte layout, the format constants (`FORMAT_VERSION = 1`, `F64_TAG = 5`, `SCALE_BITS = 255`) |
 | [`shrewd/float.rs`](../src/shrewd/float.rs) | `f64` storage: `FloatContainer`, `Scale`, and choosing the number of decimal places |
 | [`shrewd/iter.rs`](../src/shrewd/iter.rs) | The buffered iterator |
@@ -164,7 +164,7 @@ For `Shrewd<i64>` the `FloatContainer` step is skipped: `Shrewd<i64>` holds the 
 
 ### The crate-internal `Format` trait
 
-The four encodings also implement `Format`: how one encoding lays out its contents in the byte format, and reads its values back. `IntContainer` and `FloatContainer` use it to share code:
+The four encodings also implement `Format`: how one encoding lays out its contents in the byte format, and reads its values back. `IntContainer` uses it to dispatch to the encoding it holds. `FloatContainer` uses `IntContainer`'s helpers built on it (`write_tagged`, `read_contents`, `decode_map_into`), so both share the same code:
 
 | Item | Purpose |
 | :--- | :--- |
@@ -252,7 +252,7 @@ classDiagram
 | `DictionaryEncoding` | `unique_values`: the distinct values; `data`: one index per value, at `index_size` bytes | `unique_values[data[i]]` | 56 bytes |
 | `ConstantEncoding` | `data`: the value; `length`: how many | `data` | 16 bytes |
 | `IntContainer` | one of the four | — | 56 bytes: the largest variant; the variant tag fits in spare bits, so it costs nothing |
-| `FloatContainer` | `ints: IntContainer`, `scale: Scale` | `Decimal(p)`: `ints[i] ÷ 10^p`; `Bits`: `f64::from_bits(ints[i])` | 64 bytes: the 1-byte `scale` rounds 56 up to the next multiple of 8 |
+| `FloatContainer` | `ints: IntContainer`, `scale: Scale` | `Decimal(p)`: `ints[i] ÷ 10^p`; `Bits`: `f64::from_bits(ints[i])` | 64 bytes: `scale` (2 bytes: its tag and the number of places) rounds 56 up to the next multiple of 8 |
 | `Shrewd<i64>` | an `IntContainer` | — | 56 bytes |
 | `Shrewd<f64>` | a `FloatContainer` | — | 64 bytes |
 
@@ -313,7 +313,9 @@ classDiagram
 * **`Iter`** decodes `BLOCK` values at a time into its own buffer (64 by default; 544 bytes for `i64` or `f64`), then hands them out one by one. It implements `ExactSizeIterator` and `FusedIterator`.
 * **`Encoding`** and **`DecodeError`** are `#[non_exhaustive]`, so new encodings or errors can be added without breaking users' `match` statements.
 
-**Public in name only:** `Container`, `IntContainer`, `FloatContainer` and the four encoding structs are declared `pub`, because the `Repr` type of the public `Element` trait refers to them, and Rust requires that. They live in the private `shrewd` module and are not re-exported, so users still can't name them.
+**Public in name only:** `Container`, `IntContainer`, `FloatContainer` and the four encoding structs are declared `pub`, because the `Repr` type of the public `Element` trait refers to them.
+* **Required by Rust:** `IntContainer` and `FloatContainer` must be `pub`; anything less is error E0446.
+* **Required by CI:** for `Container` and the four encoding structs, Rust only warns (the `private_bounds` and `private_interfaces` lints), but CI treats warnings as errors. They all live in the private `shrewd` module and are not re-exported, so users still can't name them.
 
 ---
 

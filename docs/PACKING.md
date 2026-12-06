@@ -32,11 +32,17 @@ The Decimal scale is what makes floating-point data small: 19.99 as a bit patter
 
 ### The rule: every value must come back exactly
 
-A value may only be stored as a decimal if reading it back gives **exactly the same bits**. The check is done with the same formula that reads use:
+A value may only be stored as a decimal if reading it back gives **exactly the same bits**, and if its integer is below 2^51 (about 2.25 × 10^15). The check is done with the same formula that reads use:
 
 ```text
-fits(x, places)  =  round(x × 10^places) ÷ 10^places  has exactly the bits of x
+fits(x, places)  =  |x × 10^places| < 2^51
+                    and  round(x × 10^places) ÷ 10^places  has exactly the bits of x
 ```
+
+**Why the limit:**
+* **Exact rounding:** below 2^51, the rounding is exact and every integer converts to `f64` exactly.
+* **The limit sets the digits:** decimals have up to 15 significant digits, or 16 when the digits, read as one number, are below 2.25 × 10^15.
+* **Larger integers save nothing:** values such as 1/3 or `0.1 + 0.2` can read back exactly with 16–18 places. But their integers are then as large as their bit patterns, often spread wider, and they would cost a division on every read. Values a few steps apart near 1.0 would take 4 bytes each as decimals, against 2 as bit patterns.
 
 One scale is used for the whole vector. If any value has no decimal form, the whole vector uses Bits.
 
@@ -44,8 +50,10 @@ One scale is used for the whole vector. If any value has no decimal form, the wh
 
 ```mermaid
 flowchart TD
-    A(["Shrewd::pack(Vec&lt;f64&gt;)"]) --> P["places = 0"]
-    P --> CHK{"Check EVERY value, 16 at a time:<br/>does it fit with places?"}
+    A(["Shrewd::pack(Vec&lt;f64&gt;)"]) --> EMPTY{"empty?"}
+    EMPTY -- "yes" --> BITS
+    EMPTY -- "no" --> P["places = 0"]
+    P --> CHK{"Check EVERY value, 16 at a time:<br/>does it fit with places?<br/>(exact, and integer below 2^51)"}
     CHK -- "all fit" --> DEC
     CHK -- "a value doesn't" --> N{"Does that value fit<br/>with MORE places?"}
     N -- "yes" --> R["places = what it needs<br/>start over from the first value"] --> CHK
@@ -61,22 +69,22 @@ flowchart TD
 
 Step by step:
 
-1. **Start with 0 places** and check every value in order.
-2. **Raise when needed.** When a value doesn't fit, `pack` finds the fewest places (0 to 18) with which it does. If that's more than the current number, the number goes up and the check starts over from the first value: a value that fits with fewer places isn't guaranteed to fit with more, because its integer grows and rounding can differ. This can happen at most 18 times, because the number only goes up and stops at 18. For prices, it typically happens within the first few values (12.5 needs 1 place, then 19.99 needs 2), so the restarts are cheap.
-3. **Give up when it can't fit.** If a value fits with no number of places, or fits only with fewer places than the others need (more places would make its integer too large to be exact), the vector uses Bits.
+1. **Start with 0 places** and check every value in order. (An empty vector skips this and uses Bits.)
+2. **Raise when needed.** When a value doesn't fit, `pack` finds the fewest places (0 to 18) with which it does. If that's more than the current number, the number goes up and the check starts over from the first value: a value that fits with fewer places isn't guaranteed to fit with more, because its integer grows tenfold per place and can pass 2^51. The number only goes up and stops at 18, so this happens at most 18 times; in practice at most 16, because a vector that ends at 18 places can't hold a value that needs only 1 or 2 (see below). For prices, it typically happens within the first few values (12.5 needs 1 place, then 19.99 needs 2), so the restarts are cheap.
+3. **Give up when it can't fit.** If a value fits with no number of places, or fits only with fewer places than the others need (more places would push its integer past 2^51), the vector uses Bits.
 
-An empty vector uses Bits.
+**16 values at a time.** The check runs over chunks of 16 values without stopping at a failure: each chunk's results are combined with `&`, so there is no branch per value and the check vectorizes. Only a chunk with a failure is searched value by value, to find which value needs more places. On an Apple M-series CPU, this made `f64` packing of decimal data 6–24% faster than stopping at the first failure (14–24% for most decimal datasets). The 2^51 limit then cost 2–3% back. The check needs no conversion to `i64`, so it also vectorizes on x86 CPUs without AVX-512.
 
-**16 values at a time.** The check runs over chunks of 16 values without stopping at a failure: each chunk's results are combined with `&`, so there is no branch per value and the check vectorizes. Only a chunk with a failure is searched value by value, to find which value needs more places. This made `f64` packing of decimal data 15–24% faster than stopping at the first failure.
-
-Data that can't be stored as decimals, such as computed or random values, usually fails in its first chunk, so rejecting it costs almost nothing. Random decimals with 16–17 significant digits over a wide range also usually fail within their first few dozen values. Many digits in a narrow range can still be stored as decimals: `F64ManyDigits`, 1234.5678901234000 to 1234.5678901234999, uses 14 places and Offset, at 2 bytes per value.
+Data that can't be stored as decimals, such as computed or random values, usually fails in its first chunk, so rejecting it costs almost nothing. Decimals with 16–17 significant digits usually fail within their first few values too. Many digits in a narrow range still compress, as bit patterns: `F64ManyDigits`, 1234.5678901234000 to 1234.5678901234999, spans only 439 `f64` steps, so Offset stores it in 2 bytes per value.
 
 The two slowest cases are:
 
 * **a vector of decimals with one NaN at the end:** every value is checked once before falling back to Bits;
-* **18 raises, all at the end:** every value is checked 19 times. For example, whole numbers followed by 0.2, 0.03, 0.004 and so on, up to 18 places.
+* **16 raises, all at the end:** every value is checked 17 times. For example, zeros followed by 0.001, 0.0001 and so on, up to 10^-18.
 
-  On an M-series Mac, `pack` took about 18 ns per value in this case, against 1.4 ns for prices. The `F64LateRaises` benchmark measures it.
+  On an M-series Mac, `pack` took about 7 ns per value in this case, against 0.65 ns for prices, in one run. The `F64LateRaises` benchmark measures it.
+
+  More raises are not possible. With 18 places, every value must be below 0.00225 to keep its integer below 2^51, so no value can need only 1 or 2 places. And the other values must be 0, or need 3 places or more themselves, which would raise the places early.
 
 **Why there is no sample.** An earlier version first checked a sample of 1,024 values to choose the number of places, as ALP does. Benchmarks showed no gain at any length: random data is rejected at its first value anyway, restarts are cheap, and a sample can't see a NaN or an extra decimal place that comes last. It made packing 4,096 values 10–31% slower, so it was removed.
 
@@ -87,20 +95,19 @@ The two slowest cases are:
 | `NaN` (any sign or payload) | Not a number: there are no digits to store |
 | `inf`, `-inf` | Not finite |
 | `-0.0` | Its integer would be 0, which reads back as `+0.0`: the sign would be lost |
-| `1.0 / 3.0` | Its exact binary value needs more than 18 decimal places |
-| `0.1 + 0.2` and many other values with 16–17 significant digits | `x × 10^places` is often not exact, so the integer doesn't read back as exactly `x`. Decimals are found reliably up to about 15 significant digits. As bit patterns, such values still compress if they are close together: Offset stores the number of `f64` steps from the center |
-| `1e300` | Its integer doesn't fit in an `i64` |
+| `1.0 / 3.0`, `0.1 + 0.2`, π, and other values with 16–17 significant digits | They read back exactly only with 16–18 places, where their integer would pass 2^51. As bit patterns, such values still compress if they are close together: for positive values, each next larger `f64` has the next larger bit pattern, so Offset stores the number of steps from the center |
+| `1e300`, and whole numbers of 2^51 or more | Their integer would be 2^51 or more |
 | Subnormals such as `f64::from_bits(1)` | Far too small: they need hundreds of places |
 
 So a single NaN marking a missing value moves the whole vector to Bits. The values then usually take 8 bytes each, unless they have few enough distinct values for a dictionary.
 
 ### Why reads divide instead of multiply
 
-Multiplying by `10^-places` would be faster than dividing by `10^places`, but `0.01`, `0.1` and the like can't be stored exactly in binary, so the multiplication is often 1 bit off. Measured on 200,000 values per case, multiplying restored only 65% (1 place), 86% (2–3 places) and 70% (4–6 places) of decimals exactly. Division is correctly rounded, and restored 100%. Since a single failure moves a whole vector to Bits, multiplication would almost never be usable.
+Multiplying by `10^-places` would be faster than dividing by `10^places`, but `0.01`, `0.1` and the like can't be stored exactly in binary, so the multiplication is often 1 bit off. Measured on 200,000 values per case, multiplying restored only 48–87% of decimals exactly, depending on the number of places (1 to 6) and the data. Division is correctly rounded, and restored 100%. Since a single failure moves a whole vector to Bits, multiplication would almost never be usable.
 
 ### Rounding
 
-`round(x × 10^places)` is computed as `(x × p + 1.5·2^52) − 1.5·2^52`. This uses only IEEE additions, so it gives the same result on every platform and needs no `libm` call. It is exact while `|x × p| < 2^51`. Beyond that it may be off, but the `fits` check catches any value that would not come back exactly.
+`round(x × 10^places)` is computed as `(x × p + 1.5·2^52) − 1.5·2^52`. This uses only IEEE additions, so it gives the same result on every platform and needs no `libm` call. It is exact while `|x × p| < 2^51`, the only range `fits` accepts.
 
 ### What is stored
 
@@ -117,7 +124,7 @@ The code is `IntContainer::pack` in [`src/shrewd/encodings.rs`](../src/shrewd/en
 | Encoding | Stores | Bytes per value |
 | :--- | :--- | :--- |
 | **Constant** | One value and a count | 0 |
-| **Dictionary** | A table of the distinct values, and each value's index into it | 1, 2, 4 or 8 for the index, plus 8 per distinct value |
+| **Dictionary** | A table of the distinct values, and each value's index into it | 1, 2 or 4 for the index, plus 8 per distinct value |
 | **Offset** | A center, and each value minus the center | 1, 2, 4 or 8 |
 | **Size** | Each value at the smallest width that holds them all | 1, 2, 4 or 8 |
 
@@ -158,7 +165,7 @@ Step by step:
 5. **Is a dictionary worth trying?** `max_distinct` is the most distinct values with which a dictionary could still be smaller. It is the smallest of three limits:
    * **index width:** an index must be narrower than `offset_width`, so with 1-byte values a dictionary never helps, and with 2-byte values it needs at most 256 distinct values (1-byte indices);
    * **table size:** the table costs 8 bytes per distinct value, which must be less than what the narrower indices save;
-   * **uniqueness:** at most half the values may be distinct.
+   * **uniqueness:** fewer than half the values may be distinct: at most `len / 2 − 1` (rounded down). For example, 100 values with 49 distinct can use a dictionary, but not with 50.
 
    If the limit is 0, the dictionary is skipped.
 6. **Estimate first, for wide values.** For values wider than 2 bytes, a HyperLogLog estimate of the distinct count is made in one pass. If it's clearly above the limit, the dictionary is skipped without building a hash table. For narrow values the limit is at most 256, so this is not needed.
@@ -181,11 +188,12 @@ Step by step:
 | `f64` prices with a NaN | Bits | Size, 8 bytes | 8 |
 | `f64` all NaN, or all 2.5 | Bits, or Decimal(1) | Constant | 0 |
 | `f64` random, full precision | Bits | Size, 8 bytes | 8 |
+| `f64` full precision, within 50,000 steps of 1.0 | Bits (their decimals would pass 2^51) | Offset, 2 bytes | 2 |
 
 ---
 
 ## Guarantees
 
 * **Every value comes back exactly**, bit for bit, through `get`, `iter`, `decode_into` and `to_bytes`/`from_bytes`.
-* **The input buffer is reused** where possible: `f64` values become integers in place, and Dictionary indices are written in place. Size and Offset copy the values into a narrower buffer and then free the input.
+* **The input buffer is reused** where possible: `f64` values become integers in place, and Dictionary indices are first computed in place. The final values or indices are then copied into a narrower buffer, and the input is freed, so peak memory is the input plus the output.
 * **The choice is deterministic**: the same input always gives the same encoding and the same bytes.

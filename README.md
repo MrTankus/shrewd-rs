@@ -181,8 +181,8 @@ fn round_trip() -> Result<(), DecodeError> {
 }
 ```
 
-* **The format is portable and versioned.** All numbers are little-endian and all lengths are 8-byte `u64`s, so bytes move freely between platforms, including 32-bit and 64-bit ones. The first byte is a format version (currently 1). If a future release changes the layout, it will change the version, so bytes from a different release are rejected instead of misread. The full layout is in the `to_bytes` documentation.
-* **Decoding never panics.** Anything `from_bytes` accepts can be read without a panic, and lengths are checked against the real input before anything is allocated, so a damaged length can't trigger a huge allocation. `from_bytes` can't detect damage that still forms valid data, such as a changed value, so add a checksum if the bytes travel over an unreliable channel.
+* **The format is portable and versioned.** All numbers are little-endian and all lengths are 8-byte `u64`s, so bytes move freely between platforms, including 32-bit and 64-bit ones. The first byte is a format version (currently 1). If a future release changes the layout of existing data, it will change the version, so bytes from a different release are rejected instead of misread. A new encoding or value type gets a new tag under the same version instead, as Constant and `f64` did in 0.2.0: older releases reject it as an unknown encoding. The full layout is in the `to_bytes` documentation.
+* **Decoding never panics.** Anything `from_bytes` accepts can be read with `get`, `iter` and `decode_into` without a panic, and lengths are checked against the real input before anything is allocated, so a damaged length can't trigger a huge allocation. The one exception is the element count of Constant data, which stores its value only once, so any count is valid: damaged bytes can claim billions of elements. Check `len()` before collecting data from an untrusted source. `from_bytes` can't detect damage that still forms valid data, such as a changed value, so add a checksum if the bytes travel over an unreliable channel.
 * **For the smallest files,** run a general-purpose compressor such as zstd or LZ4 over the bytes (see Design Choices).
 
 `from_bytes` returns a `DecodeError`:
@@ -205,7 +205,7 @@ fn round_trip() -> Result<(), DecodeError> {
 
 `Shrewd<f64>` works like `Shrewd<i64>`, with the same methods. `pack` turns the values into integers and stores them with the same four encodings:
 
-* **Decimals.** When every value is a decimal with at most 18 places, each one is stored as its digits: 19.99 becomes 1999 with 2 places, and is read back as 1999 / 100. This works reliably up to about 15 significant digits; most decimals with 16 or 17 are stored as bit patterns.
+* **Decimals.** When every value is a decimal with at most 18 places, each one is stored as its digits: 19.99 becomes 1999 with 2 places, and is read back as 1999 / 100. The integer must be below 2^51 (about 2.25 × 10^15), so decimals have up to 15 significant digits, or 16 when the digits, read as one number, are below 2.25 × 10^15.
 * **Bit patterns** otherwise: each value is stored as its 64 bits. They still compress when the values are close together or few. For positive floats, each next larger `f64` has the next larger bit pattern, so values in a narrow range have bit patterns in a narrow range.
 
 ```rust
@@ -225,6 +225,7 @@ assert!(packed.memory_size() < 2 * 29_999 + 100);
 | Temperatures in a 25° band, in tenths | 1 decimal place, `Offset` | 1 |
 | One value everywhere (a default, all `NaN`) | `Constant` | 0 (a fixed 64 bytes in all) |
 | Few distinct values (rates, thresholds, categories) | decimals or bits, `Dictionary` (or `Offset` for decimals in a narrow band) | 1–4 |
+| Full-precision values close together (a few `f64` steps apart) | bit patterns, `Offset` | 1–4 |
 | Anything else (computed values, measurements with full precision) | bit patterns at full width | 8, the same as a `Vec<f64>` |
 
 * **Every value comes back exactly,** bit for bit. A value is only stored as a decimal if reading it back gives exactly its bits; `pack` checks every value. `-0.0` stays `-0.0`, and NaNs keep their sign and payload.

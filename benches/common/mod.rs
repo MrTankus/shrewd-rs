@@ -50,7 +50,8 @@ impl Rng {
 
 /// A value type the benchmarks run on: `i64` or `f64`.
 pub trait Value: Element + Copy + Default + Debug + Send + Sync + 'static {
-    /// Addition that cannot overflow-panic, so sums can be returned to keep work alive.
+    /// Addition that cannot overflow-panic, so sums can be returned to keep work alive. It must
+    /// be reorderable, so a sum measures reading the values, not the additions.
     fn add(self, other: Self) -> Self;
     /// Bits of the value, mixed into the next index of a dependent read chain.
     fn mix(self) -> u64;
@@ -82,9 +83,12 @@ impl Value for i64 {
 }
 
 impl Value for f64 {
+    // Adds the bit patterns as integers. `f64` additions would each wait for the previous one
+    // (the compiler may not reorder them), so a sum would measure addition latency instead of
+    // how fast the values are read. Integer additions are reordered and vectorized, as for i64.
     #[inline(always)]
     fn add(self, other: Self) -> Self {
-        self + other
+        f64::from_bits(self.to_bits().wrapping_add(other.to_bits()))
     }
 
     #[inline(always)]

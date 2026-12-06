@@ -154,7 +154,9 @@ pub trait Compressor: Sized {
 ///
 /// `f64` values are turned into integers, which the same encodings store. When every value is
 /// a decimal with at most 18 places, such as a price, the integers are its digits: 19.99 is
-/// stored as 1999 with 2 places. Otherwise they are the values' bit patterns. Either way every
+/// stored as 1999 with 2 places. Decimals are found reliably up to about 15 significant
+/// digits; most with 16 or 17 are stored as bit patterns. Otherwise the integers are the values'
+/// bit patterns. Either way every
 /// value comes back with exactly its bits, including `-0.0`, infinities, and NaNs with their
 /// payloads. Bit patterns save memory only when the data has few distinct values or one value
 /// everywhere.
@@ -520,7 +522,7 @@ impl<T: Element> From<Vec<T>> for Shrewd<T> {
 /// Collects an iterator into a `Shrewd`.
 ///
 /// `pack` needs all the values before it can choose an encoding, so the values are first
-/// collected into a `Vec<i64>` and then packed. This costs the same as building the vector
+/// collected into a `Vec<T>` and then packed. This costs the same as building the vector
 /// yourself and calling [`Shrewd::pack`].
 ///
 /// Collecting from an iterator that borrows a vector, such as `values.iter().copied()`, keeps

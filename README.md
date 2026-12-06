@@ -203,7 +203,7 @@ fn round_trip() -> Result<(), DecodeError> {
 
 `Shrewd<f64>` works like `Shrewd<i64>`, with the same methods. `pack` turns the values into integers and stores them with the same four encodings:
 
-* **Decimals.** When every value is a decimal with at most 18 places, each one is stored as its digits: 19.99 becomes 1999 with 2 places, and is read back as 1999 / 100.
+* **Decimals.** When every value is a decimal with at most 18 places, each one is stored as its digits: 19.99 becomes 1999 with 2 places, and is read back as 1999 / 100. This works reliably up to about 15 significant digits; most decimals with 16 or 17 are stored as bit patterns.
 * **Bit patterns** otherwise: each value is stored as its 64 bits.
 
 ```rust

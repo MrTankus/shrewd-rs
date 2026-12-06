@@ -363,24 +363,25 @@ impl Dataset for F64LateRaises {
     }
 }
 
-/// Readings with 16 or 17 significant digits, such as 1234.567890123456: 4 digits before the
-/// point and 12 or 13 after it, parsed as text would be. Most of them have a decimal form on
-/// their own, but `x × 10^places` passes 2^53 and stops being exact, so no single number of
-/// places fits them all: they are stored as bit patterns, 8 bytes each. Detection gives up
-/// within the first few dozen values.
+/// Readings with 17 significant digits in a narrow range, 1234.5678901234000 to
+/// 1234.5678901234999, parsed as text would be: many digits, but few steps between the
+/// smallest and the largest. They are stored with 14 decimal places, whose integers span about
+/// 10,000, so Offset stores them in 2 bytes each. (Their bit patterns span 439 steps, so bit
+/// patterns with Offset would be as small.) Random digits over a wide range, which
+/// no encoding can shrink, are `F64Random`.
 pub struct F64ManyDigits;
 
 impl Dataset for F64ManyDigits {
     type Value = f64;
-    const STRATEGY: &'static str = "Size";
+    const STRATEGY: &'static str = "Offset";
     const LABEL: &'static str = "F64Digits";
-    const PACKED_BYTES_PER_ELEMENT: usize = 8;
+    const PACKED_BYTES_PER_ELEMENT: usize = 2;
+    const DECIMAL_PLACES: Option<u8> = Some(14);
 
     fn value(rng: &mut Rng) -> f64 {
-        let places = 12 + rng.below(2);
-        let digits = 1_000_000_000_000_000 * 10u64.pow(places as u32 - 12);
-        let n = digits + rng.below(9 * digits);
-        format!("{n}e-{places}").parse().unwrap()
+        format!("1234.5678901234{:03}", rng.below(1_000))
+            .parse()
+            .unwrap()
     }
 }
 

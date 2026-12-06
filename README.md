@@ -257,6 +257,10 @@ The encodings:
 * **No vtable on the read path.** `Shrewd` wraps a private `enum` instead of a `Box<dyn Trait>`.
 * **No `unsafe` code and no dependencies.** Third-party crates are used only for tests and benchmarks.
 
+**Going deeper:**
+* [docs/PACKING.md](docs/PACKING.md) walks through every decision `pack` makes, for `i64` and `f64`, with flowcharts.
+* [docs/STRUCTURE.md](docs/STRUCTURE.md) shows how the types fit together.
+
 ### 🧭 Design Choices
 
 * **Whole-byte widths, on purpose.** Values and dictionary indices are stored in 1, 2, 4 or 8 bytes, so reading one is a single load with no bit shifting. Packing to the exact number of bits (as Parquet or FastLanes do) would save more space but make every read do more work.

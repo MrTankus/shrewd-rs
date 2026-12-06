@@ -1,7 +1,7 @@
 //! The [`Shrewd`] container, its encodings, and their byte format.
 
 mod codec;
-mod compressors;
+mod encodings;
 pub(crate) mod errors;
 mod float;
 pub(crate) mod iter;
@@ -23,7 +23,7 @@ use sizes::{DataSize, IndexSize};
 /// New encodings may be added in future releases, so a `match` on this type needs a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum CompressorType {
+pub enum Encoding {
     /// Each value is stored in the smallest whole-byte width that fits all values.
     Size = 1,
     /// Each value is stored as its distance from the middle of the range.
@@ -34,10 +34,10 @@ pub enum CompressorType {
     /// elements. The memory used does not grow with the number of elements.
     ///
     /// ```
-    /// use shrewd_rs::{CompressorType, Shrewd};
+    /// use shrewd_rs::{Encoding, Shrewd};
     ///
     /// let packed = Shrewd::pack(vec![42; 1_000_000]);
-    /// assert_eq!(packed.compressor_type(), CompressorType::Constant);
+    /// assert_eq!(packed.encoding(), Encoding::Constant);
     /// assert_eq!(packed.get(999_999), Some(42));
     /// assert_eq!(packed.get(1_000_000), None);
     ///
@@ -47,42 +47,42 @@ pub enum CompressorType {
     Constant = 4,
 }
 
-impl CompressorType {
+impl Encoding {
     /// Converts the encoding byte of the byte format.
     ///
-    /// 5 marks `f64` values in the same byte (`compressors::F64_TAG`), so a new encoding must
+    /// 5 marks `f64` values in the same byte (`encodings::F64_TAG`), so a new encoding must
     /// never be given the number 5.
     pub(crate) fn from_tag(tag: u8) -> Result<Self, DecodeError> {
         match tag {
-            1 => Ok(CompressorType::Size),
-            2 => Ok(CompressorType::Offset),
-            3 => Ok(CompressorType::Dictionary),
-            4 => Ok(CompressorType::Constant),
-            other => Err(DecodeError::InvalidCompressorType(other)),
+            1 => Ok(Encoding::Size),
+            2 => Ok(Encoding::Offset),
+            3 => Ok(Encoding::Dictionary),
+            4 => Ok(Encoding::Constant),
+            other => Err(DecodeError::InvalidEncoding(other)),
         }
     }
 
     /// Returns the name of the encoding: `"Size"`, `"Offset"`, `"Dictionary"` or `"Constant"`.
     ///
     /// ```
-    /// use shrewd_rs::CompressorType;
+    /// use shrewd_rs::Encoding;
     ///
-    /// assert_eq!(CompressorType::Size.as_str(), "Size");
-    /// assert_eq!(CompressorType::Offset.as_str(), "Offset");
-    /// assert_eq!(CompressorType::Dictionary.as_str(), "Dictionary");
-    /// assert_eq!(CompressorType::Constant.as_str(), "Constant");
+    /// assert_eq!(Encoding::Size.as_str(), "Size");
+    /// assert_eq!(Encoding::Offset.as_str(), "Offset");
+    /// assert_eq!(Encoding::Dictionary.as_str(), "Dictionary");
+    /// assert_eq!(Encoding::Constant.as_str(), "Constant");
     /// ```
     pub fn as_str(&self) -> &'static str {
         match self {
-            CompressorType::Size => "Size",
-            CompressorType::Offset => "Offset",
-            CompressorType::Dictionary => "Dictionary",
-            CompressorType::Constant => "Constant",
+            Encoding::Size => "Size",
+            Encoding::Offset => "Offset",
+            Encoding::Dictionary => "Dictionary",
+            Encoding::Constant => "Constant",
         }
     }
 }
 
-impl fmt::Display for CompressorType {
+impl fmt::Display for Encoding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -98,28 +98,30 @@ impl Element for i64 {}
 impl Element for f64 {}
 
 mod sealed {
-    use super::{Compressor, IntCompressor};
+    use super::{Container, IntContainer};
 
     /// The part of [`Element`](super::Element) that users cannot name or implement: how each
     /// type of value is stored.
     pub trait Sealed: Copy + Default + std::fmt::Debug {
         /// What a `Shrewd` holding this type stores. `Send + Sync` here lets generic code rely
         /// on `Shrewd<T>` being shareable between threads, as each concrete `Shrewd` is.
-        type Repr: Compressor<Value = Self> + std::fmt::Debug + Send + Sync;
+        type Repr: Container<Value = Self> + std::fmt::Debug + Send + Sync;
     }
 
     impl Sealed for i64 {
-        type Repr = IntCompressor;
+        type Repr = IntContainer;
     }
 
     impl Sealed for f64 {
-        type Repr = super::float::FloatCompressor;
+        type Repr = super::float::FloatContainer;
     }
 }
 
-// The operations every encoding provides. It cannot be named outside the crate: users call the
-// methods on `Shrewd`, which forward to the encoding it holds.
-pub trait Compressor: Sized {
+// A compressed container of values: it holds the data and answers `get`, `len`, `to_bytes` and
+// the rest. Implemented by the four encodings (`SizeEncoding` and the others), by
+// `IntContainer`, which holds one of them, and by `FloatContainer`. It cannot be named outside
+// the crate: users call the methods on `Shrewd`, which forward to the container it holds.
+pub trait Container: Sized {
     /// The type of the values that are stored.
     type Value: Copy;
 
@@ -127,7 +129,7 @@ pub trait Compressor: Sized {
     fn get(&self, index: usize) -> Option<Self::Value>;
     fn memory_size(&self) -> usize;
     fn len(&self) -> usize;
-    fn compressor_type(&self) -> CompressorType;
+    fn encoding(&self) -> Encoding;
     fn to_bytes(&self) -> Vec<u8>;
     fn from_bytes(data: &[u8]) -> Result<Self, DecodeError>;
     fn decode_into(&self, start: usize, out: &mut [Self::Value]) -> usize;
@@ -140,12 +142,12 @@ pub trait Compressor: Sized {
 /// and pack them again. `Shrewd` on its own means `Shrewd<i64>`.
 ///
 /// ```
-/// use shrewd_rs::{CompressorType, Shrewd};
+/// use shrewd_rs::{Encoding, Shrewd};
 ///
 /// // Two distinct values repeated many times, so each is stored once.
 /// let values: Vec<i64> = [-5_000_000_000, 7_000_000_000].repeat(4);
 /// let packed = Shrewd::pack(values);
-/// assert_eq!(packed.compressor_type(), CompressorType::Dictionary);
+/// assert_eq!(packed.encoding(), Encoding::Dictionary);
 ///
 /// for value in &packed {
 ///     assert!(value == -5_000_000_000 || value == 7_000_000_000);
@@ -165,12 +167,12 @@ pub trait Compressor: Sized {
 /// values as bit patterns. So if NaN marks missing values, the decimal saving is lost.
 ///
 /// ```
-/// use shrewd_rs::{CompressorType, Shrewd};
+/// use shrewd_rs::{Encoding, Shrewd};
 ///
 /// // Prices from 0.01 to 299.99 are 1 to 29,999 hundredths: 2 bytes each instead of 8.
 /// let prices: Vec<f64> = (1..=29_999).map(|cents| cents as f64 / 100.0).collect();
 /// let packed = Shrewd::pack(prices);
-/// assert_eq!(packed.compressor_type(), CompressorType::Size);
+/// assert_eq!(packed.encoding(), Encoding::Size);
 /// assert_eq!(packed.get(1_998), Some(19.99));
 /// assert!(packed.memory_size() < 2 * 29_999 + 100);
 ///
@@ -217,7 +219,7 @@ impl<T: Element> Shrewd<T> {
     /// assert_eq!(packed.len(), 3);
     /// ```
     pub fn pack(v: Vec<T>) -> Self {
-        Compressor::pack(v)
+        Container::pack(v)
     }
 
     /// Returns the value at `index`, or `None` if `index` is not less than [`len`](Self::len).
@@ -231,7 +233,7 @@ impl<T: Element> Shrewd<T> {
     /// ```
     #[inline]
     pub fn get(&self, index: usize) -> Option<T> {
-        Compressor::get(self, index)
+        Container::get(self, index)
     }
 
     /// Returns the memory used, in bytes: the heap memory that holds the data, plus the size of
@@ -245,7 +247,7 @@ impl<T: Element> Shrewd<T> {
     /// assert!(packed.memory_size() < 1_100);
     /// ```
     pub fn memory_size(&self) -> usize {
-        Compressor::memory_size(self)
+        Container::memory_size(self)
     }
 
     /// Returns the number of values.
@@ -257,7 +259,7 @@ impl<T: Element> Shrewd<T> {
     /// ```
     #[inline]
     pub fn len(&self) -> usize {
-        Compressor::len(self)
+        Container::len(self)
     }
 
     /// Returns `true` if there are no values.
@@ -280,24 +282,24 @@ impl<T: Element> Shrewd<T> {
     /// understanding performance.
     ///
     /// ```
-    /// use shrewd_rs::{CompressorType, Shrewd};
+    /// use shrewd_rs::{Encoding, Shrewd};
     ///
     /// // Values that are small enough to store in fewer bytes.
-    /// assert_eq!(Shrewd::pack(vec![-3, 120, 7, 64]).compressor_type(), CompressorType::Size);
+    /// assert_eq!(Shrewd::pack(vec![-3, 120, 7, 64]).encoding(), Encoding::Size);
     ///
     /// // Values in a narrow band far from zero.
     /// let band: Vec<i64> = (0..100).map(|x| 9_000_000_000 + x).collect();
-    /// assert_eq!(Shrewd::pack(band).compressor_type(), CompressorType::Offset);
+    /// assert_eq!(Shrewd::pack(band).encoding(), Encoding::Offset);
     ///
     /// // Few distinct values, however large.
     /// let codes: Vec<i64> = (0..100).map(|x| (x % 3) * 1_000_000_000_000).collect();
-    /// assert_eq!(Shrewd::pack(codes).compressor_type(), CompressorType::Dictionary);
+    /// assert_eq!(Shrewd::pack(codes).encoding(), Encoding::Dictionary);
     ///
     /// // The same value everywhere.
-    /// assert_eq!(Shrewd::pack(vec![7; 100]).compressor_type(), CompressorType::Constant);
+    /// assert_eq!(Shrewd::pack(vec![7; 100]).encoding(), Encoding::Constant);
     /// ```
-    pub fn compressor_type(&self) -> CompressorType {
-        Compressor::compressor_type(self)
+    pub fn encoding(&self) -> Encoding {
+        Container::encoding(self)
     }
 
     /// Encodes the values as bytes that [`from_bytes`](Self::from_bytes) can read back.
@@ -351,7 +353,7 @@ impl<T: Element> Shrewd<T> {
     /// assert_eq!(&bytes[..4], &[1, 5, 255, 4]);
     /// ```
     pub fn to_bytes(&self) -> Vec<u8> {
-        Compressor::to_bytes(self)
+        Container::to_bytes(self)
     }
 
     /// Reads values from bytes written by [`to_bytes`](Self::to_bytes).
@@ -392,7 +394,7 @@ impl<T: Element> Shrewd<T> {
     /// # Ok::<(), DecodeError>(())
     /// ```
     pub fn from_bytes(data: &[u8]) -> Result<Self, DecodeError> {
-        Compressor::from_bytes(data)
+        Container::from_bytes(data)
     }
 
     /// Decodes values starting at `start` into `out`, and returns how many values were written.
@@ -417,7 +419,7 @@ impl<T: Element> Shrewd<T> {
     /// ```
     #[inline]
     pub fn decode_into(&self, start: usize, out: &mut [T]) -> usize {
-        Compressor::decode_into(self, start, out)
+        Container::decode_into(self, start, out)
     }
 
     /// Returns an iterator over the values, in order.
@@ -457,7 +459,7 @@ impl<T: Element> Shrewd<T> {
 }
 
 // `Shrewd` is a thin wrapper: every operation goes to the representation of its value type.
-impl<T: Element> Compressor for Shrewd<T> {
+impl<T: Element> Container for Shrewd<T> {
     type Value = T;
 
     #[inline(always)]
@@ -481,8 +483,8 @@ impl<T: Element> Compressor for Shrewd<T> {
     }
 
     #[inline(always)]
-    fn compressor_type(&self) -> CompressorType {
-        self.0.compressor_type()
+    fn encoding(&self) -> Encoding {
+        self.0.encoding()
     }
 
     #[inline(always)]
@@ -548,38 +550,38 @@ impl<T: Element> FromIterator<T> for Shrewd<T> {
     }
 }
 
-/// What a `Shrewd<i64>` holds, and what a `FloatCompressor` keeps its integers in: `i64` values in
+/// What a `Shrewd<i64>` holds, and what a `FloatContainer` keeps its integers in: `i64` values in
 /// one of the four encodings.
 #[derive(Debug)]
-pub enum IntCompressor {
-    Size(SizeCompressor),
-    Offset(OffsetCompressor),
-    Dictionary(DictionaryCompressor),
-    Constant(ConstantCompressor),
+pub enum IntContainer {
+    Size(SizeEncoding),
+    Offset(OffsetEncoding),
+    Dictionary(DictionaryEncoding),
+    Constant(ConstantEncoding),
 }
 
 #[derive(Debug)]
-pub struct SizeCompressor {
+pub struct SizeEncoding {
     pub(crate) data: Vec<u8>,
     pub(crate) data_size: DataSize,
 }
 
 #[derive(Debug)]
-pub struct OffsetCompressor {
+pub struct OffsetEncoding {
     pub(crate) data: Vec<u8>,
     pub(crate) data_size: DataSize,
     pub(crate) center: i64,
 }
 
 #[derive(Debug)]
-pub struct DictionaryCompressor {
+pub struct DictionaryEncoding {
     pub(crate) data: Vec<u8>,
     pub(crate) unique_values: Vec<i64>,
     pub(crate) index_size: IndexSize,
 }
 
 #[derive(Debug)]
-pub struct ConstantCompressor {
+pub struct ConstantEncoding {
     pub(crate) data: i64,
     pub(crate) length: usize,
 }

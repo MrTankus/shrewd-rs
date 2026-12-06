@@ -13,7 +13,7 @@ Results are given for two machines. Each section below shows the AMD table first
 | OS | Linux 7.0 | macOS 26.6.2 |
 | Compiler | rustc 1.98.0 | rustc 1.100.1 |
 | Code | 0.2.0 (`eaddf78`), with the fix for [#2](https://github.com/MrTankus/shrewd-rs/issues/2) | 0.2.0 (`eaddf78`) |
-| Power | not recorded | on battery, not in Low Power Mode |
+| Power | not recorded | plugged in |
 | Default build | `cargo bench` (release profile, baseline x86-64) | `cargo bench` (release profile, the target's default CPU, `apple-m1`) |
 | Native build | `RUSTFLAGS="-C target-cpu=native" cargo bench` | the same command (`apple-m5`) |
 
@@ -74,10 +74,10 @@ Apple M5 Max:
 
 | Values | `Vec<i64>` memory | `shrewd` memory | `Vec<i64>` single lookup | `shrewd` single lookup | `Vec<i64>` independent reads | `shrewd` independent reads |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4,096 | 32 KiB | 4–8 KiB | 3.0 ns | 3.0–3.9 ns | 0.55 ns | 0.82–0.89 ns |
-| 262,144 | 2 MiB | 256–512 KiB | 7.7 ns | 4.4–5.0 ns | 0.63 ns | 0.84–0.90 ns |
-| 4.2 M | 32 MiB | 4–8 MiB | 47 ns | 10–18 ns | 3.2 ns | 1.1–2.0 ns |
-| 67 M | 512 MiB | 64–128 MiB | 117 ns | 92–103 ns | 4.6 ns | 5.7–6.7 ns |
+| 4,096 | 32 KiB | 4–8 KiB | 3.0 ns | 3.0–3.9 ns | 0.55 ns | 0.82–0.94 ns |
+| 262,144 | 2 MiB | 256–512 KiB | 7.7 ns | 4.3–5.0 ns | 0.63 ns | 0.84–0.94 ns |
+| 4.2 M | 32 MiB | 4–8 MiB | 50 ns | 10–17 ns | 3.0 ns | 1.1–1.9 ns |
+| 67 M | 512 MiB | 64–128 MiB | 114 ns | 90–102 ns | 4.7 ns | 5.6–7.0 ns |
 
 A *single lookup* waits for each read before starting the next one, which is how most code reads a value and uses it. *Independent reads* let the CPU run many reads at the same time. Both include the cost of computing a random index.
 
@@ -98,10 +98,10 @@ Apple M5 Max:
 
 | Values | `Vec<i64>` copy out | `shrewd` copy out (`decode_into`) | `Vec<i64>` sum | `shrewd` sum (`iter_buffered::<1024>`) |
 | :--- | ---: | ---: | ---: | ---: |
-| 4,096 | 0.10 ns | 0.06 ns (0.25 ns\*) | 0.06 ns | 0.13 ns (0.32 ns\*) |
-| 262,144 | 0.13 ns | 0.06–0.07 ns (0.25 ns\*) | 0.07 ns | 0.12 ns (0.30 ns\*) |
-| 4.2 M | 0.11 ns | 0.06–0.07 ns (0.25 ns\*) | 0.08 ns | 0.12 ns (0.30 ns\*) |
-| 67 M | 0.11 ns | 0.06–0.07 ns (0.25 ns\*) | 0.09 ns | 0.11–0.12 ns (0.30 ns\*) |
+| 4,096 | 0.07 ns | 0.06 ns (0.25 ns\*) | 0.06 ns | 0.13–0.14 ns (0.32 ns\*) |
+| 262,144 | 0.12 ns | 0.07 ns (0.25 ns\*) | 0.07 ns | 0.12 ns (0.30 ns\*) |
+| 4.2 M | 0.11 ns | 0.07 ns (0.25 ns\*) | 0.08 ns | 0.12 ns (0.30 ns\*) |
+| 67 M | 0.11 ns | 0.07 ns (0.25 ns\*) | 0.09 ns | 0.12 ns (0.30 ns\*) |
 
 \* Data with few distinct values. Each value needs a lookup in the table of distinct values, so it reads more slowly.
 
@@ -124,10 +124,14 @@ Apple M5 Max:
 
 | Scan | `Vec<i64>` | `shrewd` |
 | :--- | ---: | ---: |
-| `for` loop | 0.07 ns | 0.30–0.52 ns |
-| `iter().fold` | 0.07 ns | 0.14–0.39 ns |
-| `get(i)` for every index | 0.07 ns | 0.40–0.49 ns |
-| `collect` into a new `Vec<i64>` | 0.13 ns | 1.0–1.2 ns |
+| `for` loop | 0.07 ns | 0.30–0.50 ns |
+| `iter().fold` | 0.07 ns | 0.14–0.29 ns |
+| `get(i)` for every index | 0.07 ns | 0.46–0.47 ns |
+| `collect` into a new `Vec<i64>` | 0.13 ns | 1.0–1.2 ns§ |
+
+§ `collect` of data with few distinct values takes either about 0.8 ns or about 1.15 ns per value, changing from one measurement to the next, even within a run; here it measured 0.81–1.2 ns across the sizes. The other encodings do not show this.
+
+Compared with the version before 0.2.0, in an A/B run on the Apple M5 Max that alternated the two builds: `for` loops are 10–19% faster in 0.2.0, `iter().fold` and `iter_buffered::<1024>().fold` are unchanged, and `collect` of data with few distinct values measured 0.80 ns in most runs, as before, with the occasional slower run described above.
 
 ### Constant data
 
@@ -148,12 +152,12 @@ Apple M5 Max:
 
 | Values | `Vec<i64>` single lookup | `Constant` single lookup | `Vec<i64>` independent reads | `Constant` independent reads |
 | :--- | ---: | ---: | ---: | ---: |
-| 4,096 | 3.0 ns | 1.2 ns | 0.55 ns | 0.94 ns |
+| 4,096 | 3.0 ns | 1.2 ns | 0.55 ns | 0.93 ns |
 | 262,144 | 7.7 ns | 1.2 ns | 0.63 ns | 0.93 ns |
-| 4.2 M | 47 ns | 1.2 ns | 3.2 ns | 0.93 ns |
-| 67 M | 117 ns | 1.2 ns | 4.6 ns | 0.93 ns |
+| 4.2 M | 50 ns | 1.2 ns | 3.0 ns | 0.93 ns |
+| 67 M | 114 ns | 1.2 ns | 4.7 ns | 0.93 ns |
 
-Scans are another matter. Iteration still copies the value into its block buffer and reads it back, so scans are slower than a `Vec<i64>` that sits in the cache, as with the other encodings. Copying values out with `decode_into` is a plain fill, and is faster for larger data (from 4.2 M values on the AMD Ryzen 9 9900X, from 262,144 on the Apple M5 Max). Time per value, from 4,096 to 67 M values.
+Scans are another matter. Iteration still copies the value into its block buffer and reads it back, so scans are slower than a `Vec<i64>` that sits in the cache, as with the other encodings. Copying values out with `decode_into` is a plain fill, and is faster for larger data (from 4.2 M values on both machines). Time per value, from 4,096 to 67 M values.
 
 AMD Ryzen 9 9900X:
 
@@ -169,11 +173,11 @@ Apple M5 Max:
 
 | Scan | `Vec<i64>` | `Constant` |
 | :--- | ---: | ---: |
-| `for` loop | 0.06–0.09 ns | 0.29–0.30 ns |
+| `for` loop | 0.06–0.09 ns | 0.30–0.31 ns |
 | `iter().fold` | 0.06–0.09 ns | 0.12 ns |
 | `iter_buffered::<1024>().fold` | 0.06–0.09 ns | 0.11–0.13 ns |
-| Copy out in chunks | 0.09–0.13 ns | 0.06–0.10 ns |
-| `collect` into a new `Vec<i64>` | 0.07–0.13 ns | 0.60–0.87 ns |
+| Copy out in chunks | 0.10–0.11 ns | 0.06–0.11 ns |
+| `collect` into a new `Vec<i64>` | 0.07–0.13 ns | 0.61–0.95 ns |
 
 `get(i)` for every index is not shown: the compiler sees that the loop adds the same value `len` times and removes the loop, so the benchmark measures nothing.
 
@@ -195,11 +199,13 @@ Apple M5 Max:
 
 | Operation | `Vec<i64>`, default build | `shrewd`, default build | `Vec<i64>`, native build | `shrewd`, native build |
 | :--- | ---: | ---: | ---: | ---: |
-| `for` loop | 0.08 ns | 0.29–0.51 ns | 0.08 ns | 0.29–0.52 ns |
-| `iter().fold` (blocks of 64) | 0.08 ns | 0.14–0.38 ns | 0.08 ns | 0.14–0.37 ns |
-| `get(i)` for every index | 0.08 ns | 0.47–0.48 ns | 0.08 ns | 0.43–0.47 ns |
-| Copy out in chunks | 0.11 ns | 0.07–0.25 ns | 0.11 ns | 0.06–0.25 ns |
-| `collect` into a new `Vec<i64>` | 0.13 ns | 1.0–1.1 ns | 0.13 ns | 0.80–1.0 ns |
+| `for` loop | 0.08 ns | 0.30–0.51 ns | 0.08 ns | 0.29–0.51 ns |
+| `iter().fold` (blocks of 64) | 0.08 ns | 0.14–0.29 ns | 0.08 ns | 0.14–0.30 ns |
+| `get(i)` for every index | 0.08 ns | 0.46–0.47 ns | 0.08 ns | 0.46–0.47 ns |
+| Copy out in chunks | 0.11 ns | 0.06–0.25 ns | 0.11 ns | 0.07–0.25 ns |
+| `collect` into a new `Vec<i64>` | 0.13 ns | 0.81–1.0 ns§ | 0.13 ns | 0.91–1.2 ns§ |
+
+§ See [Scans of data in the cache](#scans-of-data-in-the-cache).
 
 ## Equal memory
 
@@ -229,17 +235,17 @@ Apple M5 Max:
 | Operation | Level | `Vec<i64>` | `shrewd` |
 | :--- | :--- | ---: | ---: |
 | Single lookup | L1 | 3.0 ns | 3.0–3.9 ns |
-| | L2 | 4.6 ns | 4.6–5.6 ns |
-| | L3 (16 MiB) | 26–28 ns² | 36–41 ns² |
-| | Main memory | 89–92 ns² | 102–108 ns² |
-| Independent reads | L1 | 0.55 ns | 0.82–0.94 ns |
-| | L2 | 0.59 ns | 0.84–0.96 ns |
-| | Main memory | 4.3 ns | 5.7–6.9 ns |
-| Copy out in chunks (native build) | L1 | 0.07 ns | 0.06–0.25 ns |
-| | L3 (16 MiB) | 0.10 ns | 0.07–0.25 ns |
+| | L2 | 4.6 ns | 4.6–5.5 ns |
+| | L3 (16 MiB) | 30–32 ns² | 38–51 ns² |
+| | Main memory | 89–94 ns² | 103–106 ns² |
+| Independent reads | L1 | 0.55 ns | 0.81–0.94 ns |
+| | L2 | 0.59 ns | 0.84–0.94 ns |
+| | Main memory | 4.2 ns | 5.7–6.9 ns |
+| Copy out in chunks (native build) | L1 | 0.09 ns | 0.06–0.25 ns |
+| | L3 (16 MiB) | 0.11 ns | 0.07–0.25 ns |
 | | Main memory | 0.11 ns | 0.07–0.25 ns |
 
-² The range covers the default and the native build. 16 MiB is the size of the L2 itself, so how much of the data stays in the L2 changes from run to run. In this run `shrewd` was slower at this level; in an earlier run of three, neither container was consistently faster.
+² The range covers the default and the native build. 16 MiB is the size of the L2 itself, so how much of the data stays in the L2 changes from run to run. In the runs for 0.2.0 `shrewd` was slower at this level; in an earlier set of three runs, neither container was consistently faster.
 
 ## Encoding and serialization
 
@@ -259,12 +265,12 @@ Apple M5 Max:
 
 | Operation | Result |
 | :--- | :--- |
-| `pack`, small numbers and narrow band | 2.4–4.9 G values/s |
-| `pack`, few distinct values | 430–530 M values/s |
-| `pack`, many distinct values | 117–148 M values/s (bound by the hash table) |
-| `to_bytes` and `from_bytes` | 70–100 GB/s at every size, including 67 M values; `from_bytes` of Dictionary data is the slowest, at 39–48 GB/s |
-| `pack`, one value (`Constant`) | 7.3–7.4 G values/s: only the pass that finds the minimum and the maximum |
-| `to_bytes` and `from_bytes`, `Constant` | about 3–5 ns at every size: 18 bytes, however many values |
+| `pack`, small numbers and narrow band | 2.3–4.9 G values/s |
+| `pack`, few distinct values | 410–510 M values/s |
+| `pack`, many distinct values | 117–138 M values/s (bound by the hash table) |
+| `to_bytes` and `from_bytes` | 64–89 GB/s at every size, including 67 M values; `from_bytes` of Dictionary data is the slowest, at 38–48 GB/s |
+| `pack`, one value (`Constant`) | 7.1–7.2 G values/s: only the pass that finds the minimum and the maximum |
+| `to_bytes` and `from_bytes`, `Constant` | about 3.5–5 ns at every size: 18 bytes, however many values |
 | Peak memory during `pack` | the same as above; it does not depend on the machine |
 
 ## Floating-point values
@@ -306,16 +312,16 @@ Apple M5 Max:
 
 | Values | `Vec<f64>` single lookup | Decimals and rates single lookup | Random single lookup | `Vec<f64>` independent reads | Decimals and rates independent reads | Random independent reads |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4,096 | 4.2 ns | 7.2–8.2 ns | 4.9 ns | 0.55 ns | 1.0–1.2 ns | 0.94 ns |
-| 262,144 | 11.1 ns | 8.6–9.3 ns | 9.4 ns | 0.63 ns | 1.0–1.2 ns | 0.95 ns |
-| 4.2 M | 89 ns | 15–41 ns | 91 ns | 3.3 ns | 1.2–3.4 ns | 5.0 ns |
-| 67 M | 116 ns | 111–116 ns | 116 ns | 4.7 ns | 7.7–8.6 ns | 6.0 ns |
+| 4,096 | 4.3 ns | 7.2–8.3 ns | 4.9 ns | 0.56 ns | 1.1–1.2 ns | 0.94 ns |
+| 262,144 | 8.8 ns | 8.6–9.4 ns | 9.8 ns | 0.64 ns | 1.1–1.2 ns | 0.95 ns |
+| 4.2 M | 52 ns | 15–22 ns | 79 ns | 3.2 ns | 1.3–3.1 ns | 4.8 ns |
+| 67 M | 116 ns | 97–108 ns | 119 ns | 4.7 ns | 7.7–8.8 ns | 6.1 ns |
 
-A `Constant` lookup takes 1.1 ns at every size on the AMD Ryzen 9 9900X, or 1.15 ns for independent reads, and 1.2 ns for both on the Apple M5 Max.
+A `Constant` lookup takes 1.1 ns at every size on the AMD Ryzen 9 9900X, or 1.15 ns for independent reads, and 1.2 ns, or 0.94–1.2 ns for independent reads, on the Apple M5 Max.
 
 ### Bulk reads
 
-Time per value, native build. On the AMD Ryzen 9 9900X, the native build decodes decimals in blocks with vector division, so prices and temperatures copy out at a steady 0.09 ns per value: as fast as a `Vec<f64>` at 4.2 M values, and twice as fast at 67 M. Rates do not gain from it, because each value needs a lookup in the table of distinct values before the division. On the Apple M5 Max, the default build is already as fast as the native one, and the high memory bandwidth keeps a `Vec<f64>` ahead: decimals copy out at 0.12 ns per value, close to a `Vec<f64>` at every size, and rates at 0.26 ns.
+Time per value, native build. On the AMD Ryzen 9 9900X, the native build decodes decimals in blocks with vector division, so prices and temperatures copy out at a steady 0.09 ns per value: as fast as a `Vec<f64>` at 4.2 M values, and twice as fast at 67 M. Rates do not gain from it, because each value needs a lookup in the table of distinct values before the division. On the Apple M5 Max, the default build is already as fast as the native one, and the high memory bandwidth keeps a `Vec<f64>` ahead: decimals copy out at 0.12 ns per value, close to a `Vec<f64>` at every size, and rates at 0.25–0.27 ns.
 
 AMD Ryzen 9 9900X:
 
@@ -332,18 +338,18 @@ Apple M5 Max:
 
 | Values | `Vec<f64>` copy out | Decimals copy out (`decode_into`) | Random copy out | `Vec<f64>` sum | Decimals sum (`iter_buffered::<1024>`) | Random sum |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4,096 | 0.08 ns | 0.12 ns (0.26 ns\*) | 0.09 ns | 0.06 ns | 0.19 ns (0.32 ns\*) | 0.14 ns |
-| 262,144 | 0.11 ns | 0.12 ns (0.26 ns\*) | 0.10 ns | 0.07 ns | 0.17 ns (0.30 ns\*) | 0.15 ns |
-| 4.2 M | 0.11 ns | 0.12–0.13 ns (0.26 ns\*) | 0.11 ns | 0.08 ns | 0.17–0.18 ns (0.31 ns\*) | 0.15 ns |
-| 67 M | 0.11 ns | 0.12 ns (0.26 ns\*) | 0.11 ns | 0.09 ns | 0.17 ns (0.31 ns\*) | 0.15 ns |
+| 4,096 | 0.11 ns | 0.12–0.13 ns (0.25 ns\*) | 0.10 ns | 0.06 ns | 0.19–0.20 ns (0.32 ns\*) | 0.14 ns |
+| 262,144 | 0.11 ns | 0.12 ns (0.25 ns\*) | 0.10 ns | 0.07 ns | 0.17–0.18 ns (0.30 ns\*) | 0.15 ns |
+| 4.2 M | 0.11 ns | 0.12 ns (0.27 ns\*) | 0.11 ns | 0.08 ns | 0.17–0.18 ns (0.31 ns\*) | 0.15 ns |
+| 67 M | 0.11 ns | 0.12 ns (0.26 ns\*) | 0.11 ns | 0.09 ns | 0.18 ns (0.31 ns\*) | 0.15 ns |
 
 \* Rates.
 
-A `Constant` copies out at 0.03 ns per value and sums at 0.05 ns at every size on the AMD Ryzen 9 9900X; on the Apple M5 Max, at 0.06–0.08 ns and 0.11 ns.
+A `Constant` copies out at 0.03 ns per value and sums at 0.05 ns at every size on the AMD Ryzen 9 9900X; on the Apple M5 Max, at 0.06–0.08 ns and 0.11–0.14 ns.
 
 ### Scans of data in the cache
 
-Time per value for 262,144 values. `get(i)` decodes one value at a time, so it pays the full latency of a division for each one, in both builds. On the Apple M5 Max, `get(i)` takes about 0.7 ns for random data too, which has no division: there, the cost of decoding one value at a time dominates.
+Time per value for 262,144 values. `get(i)` decodes one value at a time, so it pays the full latency of a division for each one, in both builds. On the Apple M5 Max, `get(i)` on random data, which has no division, measured 0.39 ns in one build and 0.70 ns in others, so that cell depends on code layout.
 
 AMD Ryzen 9 9900X, default build:
 
@@ -371,23 +377,23 @@ Apple M5 Max, default build:
 
 | Scan | `Vec<f64>` | Decimals | Rates | Random |
 | :--- | ---: | ---: | ---: | ---: |
-| `for` loop | 0.07 ns | 0.32–0.34 ns | 0.52 ns | 0.34 ns |
-| `iter().fold` | 0.07 ns | 0.16 ns | 0.38 ns | 0.15 ns |
-| `iter_buffered::<1024>().fold` | 0.07 ns | 0.17 ns | 0.30 ns | 0.15 ns |
-| `get(i)` for every index | 0.07 ns | 0.70 ns | 0.82 ns | 0.70 ns |
-| Copy out in chunks | 0.14 ns | 0.12 ns | 0.26 ns | 0.10 ns |
-| `collect` into a new `Vec<f64>` | 0.13 ns | 0.53–0.54 ns | 0.68 ns | 0.49 ns |
+| `for` loop | 0.07 ns | 0.33–0.34 ns | 0.51 ns | 0.34 ns |
+| `iter().fold` | 0.07 ns | 0.16–0.17 ns | 0.38 ns | 0.16 ns |
+| `iter_buffered::<1024>().fold` | 0.07 ns | 0.17–0.18 ns | 0.30 ns | 0.15 ns |
+| `get(i)` for every index | 0.07 ns | 0.70 ns | 0.77 ns | 0.39 ns |
+| Copy out in chunks | 0.12 ns | 0.12 ns | 0.25 ns | 0.10 ns |
+| `collect` into a new `Vec<f64>` | 0.13 ns | 0.61–0.62 ns | 0.78 ns | 0.49 ns |
 
 Apple M5 Max, native build:
 
 | Scan | `Vec<f64>` | Decimals | Rates | Random |
 | :--- | ---: | ---: | ---: | ---: |
-| `for` loop | 0.07 ns | 0.33 ns | 0.53 ns | 0.34 ns |
-| `iter().fold` | 0.07 ns | 0.16 ns | 0.31 ns | 0.15 ns |
-| `iter_buffered::<1024>().fold` | 0.07 ns | 0.17 ns | 0.30 ns | 0.15 ns |
+| `for` loop | 0.07 ns | 0.33–0.34 ns | 0.53 ns | 0.34 ns |
+| `iter().fold` | 0.07 ns | 0.16 ns | 0.32 ns | 0.16 ns |
+| `iter_buffered::<1024>().fold` | 0.07 ns | 0.17–0.18 ns | 0.30 ns | 0.15 ns |
 | `get(i)` for every index | 0.07 ns | 0.70 ns | 0.81 ns | 0.70 ns |
-| Copy out in chunks | 0.11 ns | 0.12 ns | 0.26 ns | 0.10 ns |
-| `collect` into a new `Vec<f64>` | 0.13 ns | 0.61 ns | 0.82 ns | 0.63 ns |
+| Copy out in chunks | 0.11 ns | 0.12 ns | 0.25 ns | 0.10 ns |
+| `collect` into a new `Vec<f64>` | 0.13 ns | 0.61–0.64 ns | 0.81 ns | 0.49 ns |
 
 ### Equal memory
 
@@ -412,14 +418,14 @@ Apple M5 Max:
 
 | Operation | Level | `Vec<f64>` | Decimals and rates | Random |
 | :--- | :--- | ---: | ---: | ---: |
-| Single lookup | L1 | 4.2 ns | 7.2–8.1 ns | 4.9 ns |
-| | L2 | 5.8 ns | 8.9–9.7 ns | 6.7 ns |
-| | L3 (16 MiB) | 31–36 ns‡ | 42–50 ns‡ | 40–48 ns‡ |
-| | Main memory | 90 ns‡ | 108–114 ns‡ | 104 ns‡ |
-| Independent reads | L1 | 0.56 ns | 1.0–1.2 ns | 0.94 ns |
-| | L2 | 0.60 ns | 1.0–1.2 ns | 0.87 ns |
-| | Main memory | 4.2 ns | 7.7–8.8 ns | 5.7 ns |
-| Copy out in chunks (native build) | L1 | 0.09 ns | 0.12 ns (0.26 ns\*) | 0.09 ns |
+| Single lookup | L1 | 4.2 ns | 7.3–8.3 ns | 5.0 ns |
+| | L2 | 5.8 ns | 9.0–9.9 ns | 6.8 ns |
+| | L3 (16 MiB) | 31–34 ns‡ | 45–48 ns‡ | 35–44 ns‡ |
+| | Main memory | 92–95 ns‡ | 108–112 ns‡ | 105–108 ns‡ |
+| Independent reads | L1 | 0.57 ns | 1.1–1.2 ns | 0.98 ns |
+| | L2 | 0.61 ns | 1.1–1.2 ns | 1.0 ns |
+| | Main memory | 4.5 ns | 7.7–8.9 ns | 5.9 ns |
+| Copy out in chunks (native build) | L1 | 0.09 ns | 0.12 ns (0.25 ns\*) | 0.10 ns |
 | | L3 (16 MiB) | 0.11 ns | 0.12 ns (0.26 ns\*) | 0.11 ns |
 | | Main memory | 0.11 ns | 0.12 ns (0.26 ns\*) | 0.11 ns |
 
@@ -449,16 +455,16 @@ Apple M5 Max:
 
 | Operation | Result |
 | :--- | :--- |
-| `pack`, prices and temperatures | 1.2–1.6 G values/s |
-| `pack`, rates | 360–430 M values/s |
-| `pack`, one value (`Constant`) | 1.8 G values/s |
-| `pack`, random (bit patterns) | 540 M–1.0 G values/s |
-| `pack`, prices with NaN | 490 M–1.0 G values/s |
-| `pack`, late NaN | 480–770 M values/s |
-| `pack`, late raises | 130–143 M values/s |
-| `pack`, many digits | 1.4–4.4 G values/s |
-| `to_bytes` and `from_bytes` | 69–100 GB/s at every size; `from_bytes` of rates is the slowest, at 39–48 GB/s |
-| `to_bytes` and `from_bytes`, `Constant` | about 5 ns at every size: 20 bytes, however many values |
+| `pack`, prices and temperatures | 1.1–1.6 G values/s |
+| `pack`, rates | 330–420 M values/s |
+| `pack`, one value (`Constant`) | 1.7–1.8 G values/s |
+| `pack`, random (bit patterns) | 570 M–1.0 G values/s |
+| `pack`, prices with NaN | 480 M–1.0 G values/s |
+| `pack`, late NaN | 440–770 M values/s |
+| `pack`, late raises | 124–136 M values/s |
+| `pack`, many digits | 1.4–4.3 G values/s |
+| `to_bytes` and `from_bytes` | 67–101 GB/s at every size; `from_bytes` of rates is the slowest, at 38–45 GB/s. One outlier: `to_bytes` of random data at 67 M values ran at 29 GB/s |
+| `to_bytes` and `from_bytes`, `Constant` | about 4.5–5 ns at every size: 20 bytes, however many values |
 | Memory | the same as above; it does not depend on the machine |
 
 ## Reading the results

@@ -557,6 +557,18 @@ mod tests {
     }
 
     #[test]
+    fn test_a_raise_rechecks_the_earlier_values() {
+        // 2^63 fits with 0 places, so the check passes it, then 0.5 raises the places to 1. With
+        // 1 place 2^63's integer would overflow an i64, so the check must start over, find
+        // that 2^63 no longer fits, and store bit patterns. Continuing from 0.5 instead would
+        // choose 1 place, and 2^63 would read back wrong.
+        let values = vec![2f64.powi(63), 0.5];
+        assert!(fits(values[0], 0) && !fits(values[0], 1));
+        assert_eq!(decimal_places(&values), None);
+        assert_round_trip(values, CompressorType::Size, None, "2^63 then 0.5");
+    }
+
+    #[test]
     fn test_one_value_without_a_decimal_form_stores_all_as_bits() {
         for (bad, label) in [
             (f64::NAN, "NaN"),

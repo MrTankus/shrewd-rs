@@ -2,7 +2,7 @@
 
 All notable changes to this crate are listed here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, a breaking change raises the minor version (0.1 → 0.2).
 
-## [0.2.0] - Unreleased
+## [0.2.0]
 
 ### Added
 

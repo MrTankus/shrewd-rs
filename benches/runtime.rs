@@ -3,9 +3,9 @@ mod common;
 use std::fmt;
 
 use common::{
-    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64LateNan, F64Price,
-    F64PriceWithNan, F64Random, F64Temperature, LENS, ManyDistinct, Offset, Packed, RANDOM_READS,
-    READ_LENS, Rng, Size, Subject, Value, chase, reduce,
+    Constant, Dataset, Dictionary, F64Constant, F64Dictionary, F64LateNan, F64LateRaises,
+    F64ManyDigits, F64Price, F64PriceWithNan, F64Random, F64Temperature, LENS, ManyDistinct,
+    Offset, Packed, RANDOM_READS, READ_LENS, Rng, Size, Subject, Value, chase, reduce,
 };
 use divan::counter::{BytesCount, ItemsCount};
 use divan::{AllocProfiler, Bencher, black_box};
@@ -26,7 +26,7 @@ fn main() {
     types = [
         Size, Offset, Dictionary, ManyDistinct, Constant,
         F64Price, F64Temperature, F64Dictionary, F64Constant, F64Random, F64PriceWithNan,
-        F64LateNan,
+        F64LateNan, F64LateRaises, F64ManyDigits,
     ],
     args = LENS
 )]

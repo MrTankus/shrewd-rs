@@ -333,6 +333,57 @@ impl Dataset for F64LateNan {
     }
 }
 
+/// `pack`'s worst case for restarts: whole numbers from 0 to 9, then 18 values at the very end
+/// that each need one more decimal place than the one before (0.2, 0.03, 0.004, ...). Each of
+/// them raises the number of places, and the check starts over from the first value, so `pack`
+/// checks every value 19 times before choosing 18 places. Stored as 28 distinct integers up to
+/// 9 × 10^18, in a dictionary with 1-byte indices.
+pub struct F64LateRaises;
+
+impl Dataset for F64LateRaises {
+    type Value = f64;
+    const STRATEGY: &'static str = "Dictionary";
+    const LABEL: &'static str = "F64Raises";
+    const PACKED_BYTES_PER_ELEMENT: usize = 1;
+    const DECIMAL_PLACES: Option<u8> = Some(18);
+
+    fn value(rng: &mut Rng) -> f64 {
+        rng.below(10) as f64
+    }
+
+    fn generate(len: usize) -> Vec<f64> {
+        let mut rng = Rng::new(0x5EED ^ len as u64);
+        let mut values: Vec<f64> = (0..len).map(|_| Self::value(&mut rng)).collect();
+        let tail = len.saturating_sub(18);
+        for (places, value) in (1..).zip(&mut values[tail..]) {
+            // The decimal 0.0...0d with `places` places, parsed as text would be.
+            *value = format!("{}e-{places}", places % 9 + 1).parse().unwrap();
+        }
+        values
+    }
+}
+
+/// Readings with 16 or 17 significant digits, such as 1234.567890123456: 4 digits before the
+/// point and 12 or 13 after it, parsed as text would be. Most of them have a decimal form on
+/// their own, but `x × 10^places` passes 2^53 and stops being exact, so no single number of
+/// places fits them all: they are stored as bit patterns, 8 bytes each. Detection gives up
+/// within the first few dozen values.
+pub struct F64ManyDigits;
+
+impl Dataset for F64ManyDigits {
+    type Value = f64;
+    const STRATEGY: &'static str = "Size";
+    const LABEL: &'static str = "F64Digits";
+    const PACKED_BYTES_PER_ELEMENT: usize = 8;
+
+    fn value(rng: &mut Rng) -> f64 {
+        let places = 12 + rng.below(2);
+        let digits = 1_000_000_000_000_000 * 10u64.pow(places as u32 - 12);
+        let n = digits + rng.below(9 * digits);
+        format!("{n}e-{places}").parse().unwrap()
+    }
+}
+
 pub fn packed<D: Dataset>(len: usize) -> Shrewd<D::Value> {
     let packed = Shrewd::pack(D::generate(len));
     assert_eq!(

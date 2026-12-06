@@ -4,7 +4,7 @@ These are the full measurements behind the summary in the [README](README.md#-pe
 
 ## Machine and build
 
-Results are given for two machines. Each section below shows the AMD table first, then the Apple one.
+Full results are given for two machines. Each section below shows the AMD table first, then the Apple one. Two more machines, an AMD Ryzen 7 7700 and an Apple M1 Max, are compared with them in [More machines](#more-machines).
 
 | | AMD Ryzen 9 9900X | Apple M5 Max |
 | :--- | :--- | :--- |
@@ -466,6 +466,44 @@ Apple M5 Max:
 | `to_bytes` and `from_bytes` | 67–101 GB/s at every size; `from_bytes` of rates is the slowest, at 38–45 GB/s. One outlier: `to_bytes` of random data at 67 M values ran at 29 GB/s |
 | `to_bytes` and `from_bytes`, `Constant` | about 4.5–5 ns at every size: 20 bytes, however many values |
 | Memory | the same as above; it does not depend on the machine |
+
+## More machines
+
+Two more machines ran the same benchmarks on the same code. Their results tell the same story as the two machines above, with different margins, so this section compares the key results of all four instead of repeating every table.
+
+| | AMD Ryzen 7 7700 | Apple M1 Max |
+| :--- | :--- | :--- |
+| Date | 2026-12-06 | 2026-12-06 |
+| CPU | 8 cores (Zen 4), 1 MiB L2 per core, 32 MiB L3 | 8 performance cores with 128 KiB L1d each and 12 MiB L2 per 4 cores, 2 efficiency cores; no L3 |
+| OS | Windows 11 Pro (build 26300) | macOS 27.2.1 |
+| Compiler | rustc 1.100.1 | rustc 1.100.1 |
+| Code | 0.2.0 (`eaddf78`) | 0.2.0 (`eaddf78`) |
+| Default build | `cargo bench` (baseline x86-64) | `cargo bench` (`apple-m1`) |
+| Native build | `RUSTFLAGS="-C target-cpu=native" cargo bench` (`znver4`) | the same command, which builds the same code (`apple-m1`) |
+| Power | the Balanced power plan | not recorded |
+
+Time per value, or per lookup. Where a cell shows an arrow, the left side is the `Vec` and the right side is `shrewd`; ranges cover the datasets, as in the tables above.
+
+| | AMD Ryzen 9 9900X | AMD Ryzen 7 7700 | Apple M5 Max | Apple M1 Max |
+| :--- | ---: | ---: | ---: | ---: |
+| Single lookup, 262,144 values | 8.4 → 4.2–4.8 ns | 10.7 → 4.6–5.1 ns | 7.7 → 4.3–5.0 ns | 8.6 → 6.6–7.5 ns |
+| Single lookup, 4.2 M values | 55 → 11–18 ns | 62 → 25–49 ns | 50 → 10–17 ns | 50 → 13–25 ns |
+| Single lookup, 67 M values | 93 → 84–87 ns | 99 → 83–88 ns | 114 → 90–102 ns | 120 → 85–105 ns |
+| Independent reads, 67 M values | 10.5 → 13.7–15.1 ns | 12.8 → 17–26 ns | 4.7 → 5.6–7.0 ns | 6.8 → 8.4–9.7 ns |
+| `iter().fold`, 262,144 values | 0.09 → 0.22–0.26 ns | 0.07 → 0.22–0.32 ns | 0.07 → 0.14–0.29 ns | 0.09 → 0.21–0.44 ns |
+| Copy out, 67 M values, native build\* | 0.18 → 0.04 ns | 0.14 → 0.06–0.08 ns | 0.11 → 0.07 ns | 0.13 → 0.10 ns |
+| Sum with `iter_buffered::<1024>`, 67 M values, native build\* | 0.14 → 0.05–0.06 ns | 0.16 → 0.09–0.12 ns | 0.09 → 0.12 ns | 0.13 → 0.17 ns |
+| `pack`, small numbers and narrow band | 1.6–2.8 G values/s | 1.0–1.7 G values/s | 2.3–4.9 G values/s | 1.6–3.5 G values/s |
+| `pack`, few distinct values | 340–400 M values/s | 210–265 M values/s | 410–510 M values/s | 240–310 M values/s |
+| `f64` single lookup, 4,096 values (decimals and rates) | 3.5 → 6.7–7.3 ns | 4.3 → 7.1–7.6 ns | 4.3 → 7.2–8.3 ns | 5.6 → 10.9–11.8 ns |
+| `f64` single lookup, 4.2 M values (decimals and rates) | 53 → 14–15 ns | 40 → 16 ns | 52 → 15–22 ns | 50 → 19–33 ns |
+| `f64` decimals copy out, 67 M values, native build | 0.18 → 0.09 ns | 0.14 → 0.22 ns | 0.11 → 0.12 ns | 0.13 → 0.20–0.23 ns |
+| `pack`, `f64` prices and temperatures | 660–760 M values/s | 440–640 M values/s | 1.1–1.6 G values/s | 770 M–1.1 G values/s |
+
+\* Small numbers and narrow-band data. Data with few distinct values reads more slowly on every machine, as in the tables above.
+
+* **AMD Ryzen 7 7700:** the same picture as the Ryzen 9 9900X, with smaller margins. Lookups at 4.2 M values are 1.3–2.5× faster than with a `Vec<i64>` instead of 3–5×, independent reads at that size are as fast or up to 1.5× slower, and `pack` is about 40% slower. The native build makes copying out 2.8–3.9× faster than the default build, but `f64` decimals do not reach the Ryzen 9 9900X's speed: they copy out at 0.22 ns per value, slower than a `Vec<f64>`. `to_bytes` and `from_bytes` run at 34–81 GB/s while the data is in cache and at 9–12 GB/s from 4.2 M values, where getting fresh memory from Windows dominates. One measurement, `from_bytes` of Dictionary data at 4,096 values, took 2.8 GB/s; treat it as an outlier.
+* **Apple M1 Max:** the same picture as the Apple M5 Max, with most times 20–50% longer. Its default and native builds produce the same code, so the differences between them are noise. As on the Apple M5 Max, a 32 MiB `Vec<i64>` no longer fits in its L2 at 4.2 M values while `shrewd` does, so lookups there are 2–3.8× faster, and independent reads are faster too.
 
 ## Reading the results
 

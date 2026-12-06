@@ -272,7 +272,7 @@ The encodings:
 
 ## ⚡ Performance
 
-This section is a summary. The full results, including `Shrewd<f64>`, Constant data and both test machines, are in [BENCHMARKS.md](BENCHMARKS.md).
+This section is a summary. The full results, including `Shrewd<f64>`, Constant data and all four test machines, are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Performance Tips
 
